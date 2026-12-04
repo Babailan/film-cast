@@ -35,6 +35,21 @@ cargo build --release
 Binaries: `target\release\film-cast.exe` (CLI) and `target\release\film-cast-gui.exe`.
 They find GStreamer on their own (default install folders, `GSTREAMER_1_0_ROOT_MSVC_X86_64`, or `PATH`), so you can double-click them. `film-cast.bat` also starts the app.
 
+## Package (runs without GStreamer installed)
+
+```powershell
+.\package.ps1        # builds, then writes dist\film-cast\ and dist\film-cast-win64.zip
+```
+
+The package carries its own GStreamer, FFmpeg and Visual C++ runtime DLLs in
+`gstreamer\` (about 83 MB, 32 MB zipped), with only the plugins film-cast uses.
+Unzip it anywhere and run `film-cast-gui.exe`. A bundled copy ignores any
+installed GStreamer. Licences of the bundled parts are in `THIRD-PARTY.txt`
+(x264 is GPL; delete `gstx264.dll` to ship without it).
+
+To add a plugin, add its name to `$Plugins` in `package.ps1`. Its DLL
+dependencies are found automatically.
+
 ## Use
 
 ```powershell
