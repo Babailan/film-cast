@@ -27,7 +27,10 @@ use crate::plan::{AudioAction, StreamPlan, VideoAction};
 
 pub const TARGET_SEGMENT_SECS: u32 = 4;
 pub const MASTER: &str = "master.m3u8";
-pub const SUBTITLES: &str = "subs.vtt";
+/// File name of text track `track_id` inside a session directory.
+pub fn subtitle_file(track_id: i64) -> String {
+    format!("subs{track_id}.vtt")
+}
 const VIDEO_PL: &str = "v.m3u8";
 const AUDIO_PL: &str = "a.m3u8";
 
@@ -403,13 +406,9 @@ fn on_pad(
                 tail.push(make("videoconvert")?);
                 tail.push(make("videoscale")?);
                 tail.push(capsfilter(&format!(
-                    "video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1"
+                    "video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1"
                 ))?);
-                let enc = make("x264enc")?;
-                enc.set_property("bitrate", *kbps);
-                enc.set_property_from_str("speed-preset", "veryfast");
-                enc.set_property("key-int-max", ((fps * 2.0).round() as u32).max(1));
-                tail.push(enc);
+                tail.push(h264_encoder(*kbps, fps, *height)?);
                 tail.push(capsfilter("video/x-h264,profile=high")?);
                 tail.push(make("h264parse")?);
                 tail.push(queue()?);
@@ -521,6 +520,57 @@ fn capsfilter(caps: &str) -> Result<gst::Element> {
     let f = make("capsfilter")?;
     f.set_property("caps", gst::Caps::from_str(caps)?);
     Ok(f)
+}
+
+/// H.264 encoder: GPU first (NVIDIA, AMD, Intel), then x264. Keyframes every
+/// 2 s so segments can be cut on time. `FILM_CAST_ENCODER=x264enc` (or any
+/// factory name) overrides the choice.
+fn h264_encoder(kbps: u32, fps: f64, height: u32) -> Result<gst::Element> {
+    let gop = ((fps * 2.0).round() as u32).max(1).to_string();
+    let kbps = kbps.to_string();
+    let forced = std::env::var("FILM_CAST_ENCODER").ok();
+    let order: Vec<&str> = match forced.as_deref() {
+        Some(f) => vec![f],
+        None => vec!["nvh264enc", "amfh264enc", "qsvh264enc", "x264enc"],
+    };
+    for factory in order {
+        let Ok(enc) = gst::ElementFactory::make(factory).build() else {
+            continue;
+        };
+        try_set(&enc, "bitrate", &kbps);
+        match factory {
+            "x264enc" => {
+                try_set(&enc, "key-int-max", &gop);
+                // Full-resolution 4K on the CPU needs a faster preset to keep up.
+                let preset = if height > 1440 {
+                    "superfast"
+                } else {
+                    "veryfast"
+                };
+                try_set(&enc, "speed-preset", preset);
+            }
+            _ => {
+                try_set(&enc, "gop-size", &gop);
+                try_set(&enc, "rc-mode", "vbr");
+                try_set(&enc, "preset", "p5");
+                try_set(&enc, "usage", "transcoding");
+            }
+        }
+        tracing::info!("video encoder: {factory}");
+        return Ok(enc);
+    }
+    bail!("no H.264 encoder found (need x264enc from gst-plugins-ugly)")
+}
+
+/// Set a property from its string form if the element has it and the value
+/// parses; encoders differ in what they expose.
+fn try_set(e: &gst::Element, name: &str, value: &str) {
+    if let Some(p) = e.find_property(name) {
+        match gst::glib::Value::deserialize(value, p.value_type()) {
+            Ok(v) => e.set_property_from_value(name, &v),
+            Err(_) => tracing::debug!("{}: ignoring {name}={value}", e.name()),
+        }
+    }
 }
 
 fn aac_encoder(kbps: u32) -> Result<gst::Element> {

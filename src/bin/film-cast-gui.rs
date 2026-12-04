@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,12 +10,23 @@ use std::time::Duration;
 use eframe::egui;
 use film_cast::controller::{AppStatus, Controller, is_video_file};
 use film_cast::discovery::{self, Device};
+use film_cast::media::MediaInfo;
 use film_cast::plan::Prefs;
+use film_cast::subtitles::{self, SubtitleChoice};
 use film_cast::{DEFAULT_HTTP_PORT, fmt_time};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 fn main() -> eframe::Result<()> {
+    if let Err(e) = film_cast::locate_gstreamer() {
+        eprintln!("{e}");
+        rfd::MessageDialog::new()
+            .set_title("film-cast")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(e.to_string())
+            .show();
+        std::process::exit(1);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -58,6 +70,11 @@ struct App {
     error: Arc<Mutex<Option<String>>>,
     seek_drag: Option<f64>,
     volume: f32,
+    /// Probe results per file (for the track menus).
+    probes: Arc<Mutex<HashMap<PathBuf, Result<MediaInfo, String>>>>,
+    probing: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Audio track and subtitles picked per file.
+    choices: HashMap<PathBuf, (Option<usize>, SubtitleChoice)>,
 }
 
 impl App {
@@ -76,6 +93,9 @@ impl App {
             error: Arc::default(),
             seek_drag: None,
             volume: 0.5,
+            probes: Arc::default(),
+            probing: Arc::default(),
+            choices: HashMap::new(),
         };
         app.scan();
         app
@@ -123,8 +143,148 @@ impl App {
         };
         self.selected_item = Some(index);
         *self.error.lock().unwrap() = None;
-        let prefs = self.prefs.clone();
+        let mut prefs = self.prefs.clone();
+        if let Some((audio, subtitle)) = self.choices.get(&file) {
+            prefs.audio_index = *audio;
+            prefs.subtitle = *subtitle;
+        }
         self.run(move |ctl| async move { ctl.cast(device, file, 0.0, prefs).await });
+    }
+
+    /// Probe result for `path`, starting a background probe on first use.
+    fn probe(&self, path: &PathBuf, ctx: &egui::Context) -> Option<Result<MediaInfo, String>> {
+        if let Some(r) = self.probes.lock().unwrap().get(path) {
+            return Some(r.clone());
+        }
+        if self.probing.lock().unwrap().insert(path.clone()) {
+            let (probes, path, ctx) = (self.probes.clone(), path.clone(), ctx.clone());
+            self.rt.spawn_blocking(move || {
+                let r = film_cast::media::probe(&path).map_err(|e| format!("{e:#}"));
+                probes.lock().unwrap().insert(path, r);
+                ctx.request_repaint();
+            });
+        }
+        None
+    }
+
+    /// Audio and subtitle menus for the selected file. While that file is
+    /// playing, a change switches the track on the TV.
+    fn tracks_ui(&mut self, ui: &mut egui::Ui, st: &AppStatus) {
+        let path = self
+            .selected_item
+            .and_then(|i| self.playlist.get(i).cloned())
+            .or_else(|| st.file.clone());
+        let Some(path) = path else {
+            ui.weak("Select a file to pick its audio and subtitles.");
+            return;
+        };
+        let playing = st.file.as_ref() == Some(&path) && !st.title.is_empty();
+        let media = match self.probe(&path, ui.ctx()) {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Reading tracks…");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ui.visuals().warn_fg_color, e);
+                return;
+            }
+            Some(Ok(m)) => m,
+        };
+        let (mut audio, mut subtitle) = self
+            .choices
+            .get(&path)
+            .copied()
+            .unwrap_or((None, SubtitleChoice::Auto));
+        if playing {
+            audio = Some(st.audio_index);
+            subtitle = st.subtitle;
+        }
+
+        if let Some(v) = &media.video {
+            ui.weak(format!(
+                "{:?} {}×{} {:.3} fps {}-bit",
+                v.codec, v.width, v.height, v.fps, v.bit_depth
+            ));
+        }
+
+        ui.label("Audio:");
+        let audio_label = |i: usize| {
+            let a = &media.audio[i];
+            let lang = a
+                .language
+                .as_deref()
+                .map(subtitles::language_name)
+                .unwrap_or_else(|| "Unknown".into());
+            let codec = match &a.codec {
+                film_cast::media::AudioCodec::Aac => "AAC".to_string(),
+                film_cast::media::AudioCodec::Other(c) => c.trim_start_matches("x-").to_uppercase(),
+            };
+            format!("{} {lang} — {codec} {} ch", i + 1, a.channels)
+        };
+        let mut picked_audio = audio.unwrap_or(0).min(media.audio.len().saturating_sub(1));
+        let before_audio = picked_audio;
+        if media.audio.is_empty() {
+            ui.weak("none");
+        } else {
+            egui::ComboBox::from_id_salt("audio")
+                .width(ui.available_width())
+                .selected_text(audio_label(picked_audio))
+                .show_ui(ui, |ui| {
+                    for i in 0..media.audio.len() {
+                        ui.selectable_value(&mut picked_audio, i, audio_label(i));
+                    }
+                });
+        }
+
+        ui.label("Subtitles:");
+        let options = subtitles::options(&media);
+        let shown = match subtitle {
+            SubtitleChoice::Auto => {
+                if options.iter().any(|o| o.choice == SubtitleChoice::External) {
+                    SubtitleChoice::External
+                } else {
+                    SubtitleChoice::Off
+                }
+            }
+            c => c,
+        };
+        let mut picked_sub = shown;
+        let current_label = options
+            .iter()
+            .find(|o| o.choice == shown)
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| "Off".into());
+        egui::ComboBox::from_id_salt("subs")
+            .width(ui.available_width())
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                for o in &options {
+                    ui.add_enabled_ui(o.available, |ui| {
+                        ui.selectable_value(&mut picked_sub, o.choice, &o.label);
+                    });
+                }
+            });
+        if options.len() == 1 {
+            ui.weak("No subtitles in this file.");
+        }
+
+        if picked_audio != before_audio {
+            self.choices
+                .insert(path.clone(), (Some(picked_audio), subtitle));
+            if playing {
+                self.run(move |ctl| async move { ctl.set_audio(picked_audio).await });
+            }
+        }
+        if picked_sub != shown {
+            let audio = self.choices.get(&path).and_then(|c| c.0).or(audio);
+            self.choices.insert(path.clone(), (audio, picked_sub));
+            if playing {
+                self.run(move |ctl| async move { ctl.set_subtitle(picked_sub).await });
+            }
+        }
     }
 
     fn add_files(&mut self, files: impl IntoIterator<Item = PathBuf>) {
@@ -290,24 +450,20 @@ impl eframe::App for App {
 
         egui::Panel::right("options")
             .resizable(false)
-            .default_size(200.0)
+            .default_size(240.0)
             .show(ui, |ui| {
+                ui.heading("Tracks");
+                self.tracks_ui(ui, &st);
+                ui.separator();
                 ui.heading("Options");
                 ui.checkbox(&mut self.prefs.force_transcode, "Always convert");
                 ui.checkbox(&mut self.prefs.no_hevc, "Device has no HEVC");
-                ui.label("Max convert height:");
-                let mut h = self.prefs.max_transcode_height.unwrap_or(1080);
-                egui::ComboBox::from_id_salt("maxh")
-                    .selected_text(format!("{h}p"))
-                    .show_ui(ui, |ui| {
-                        for v in [720, 1080, 1440, 2160] {
-                            ui.selectable_value(&mut h, v, format!("{v}p"));
-                        }
-                    });
-                self.prefs.max_transcode_height = Some(h);
+                ui.weak(
+                    "Video is remuxed untouched when the TV supports it. When it \
+                     must be converted, it keeps the source resolution.",
+                );
                 ui.separator();
                 ui.weak(format!("Serving on port {}", self.ctl.port()));
-                ui.weak("Subtitles: put a .srt or .vtt with the same name next to the video.");
             });
 
         egui::CentralPanel::default().show(ui, |ui| {

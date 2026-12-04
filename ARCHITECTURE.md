@@ -32,7 +32,9 @@ pulls the stream from there.
    - Video is copied for 8-bit H.264 up to the device's resolution, and for HEVC
      (including 10-bit) when the device supports it. Everything else (VP9,
      AV1, MPEG-2, VC-1, interlaced, over 60 fps, 10-bit H.264) is transcoded
-     to H.264 with x264.
+     to H.264 **at the source resolution** (scaled down only past what the device can
+     display), with the first working encoder of `nvh264enc`, `amfh264enc`,
+     `qsvh264enc`, `x264enc`, at about 0.15 bit/pixel/frame.
    - Audio is copied when it is AAC. AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus and so on
      are transcoded to stereo AAC, 192 kbit/s.
 4. **HLS session** (`src/hls.rs`): one GStreamer pipeline per playback:
@@ -63,9 +65,11 @@ pulls the stream from there.
      otherwise checks where the seek landed. A full VOD playlist (roadmap)
      removes this restart.
    - **Fallback:** if the TV rejects the LOAD of an HEVC copy, it retries with an H.264 transcode.
-8. **Subtitles** (`src/subtitles.rs`): sidecar `.srt` / `.vtt` next to the
-   video are converted to WebVTT, shifted to the session's start time, and
-   attached as a Cast text track.
+8. **Subtitles** (`src/subtitles.rs`): sidecar `.srt` / `.vtt` files and embedded
+   text tracks (SRT/pango markup, ASS/SSA, WebVTT, tx3g). Embedded tracks are read in
+   one demux-only pass over the file (cached per file), converted to WebVTT, shifted
+   to the session's start time, and sent as Cast text tracks. All of them go with
+   LOAD, so switching is an `EDIT_TRACKS_INFO`, including from the TV's own menu.
 
 Front ends: `film-cast` (CLI) and `film-cast-gui` (egui desktop app).
 Both drive the same `Controller`.
@@ -82,12 +86,12 @@ receiver app IDs, private namespaces, names or assets are used. Differences:
 | Receiver | private custom receiver (hls.js) | Google's public Default Media Receiver |
 | Playlist | full VOD playlist up front; each segment transcoded on demand | progressive `EVENT` playlist; seek outside the produced range restarts the session |
 | Segments | MPEG-TS or fMP4 | fMP4/CMAF only |
-| HW encode | Intel Quick Sync | not yet (x264 only) |
+| HW encode | Intel Quick Sync | NVENC, AMF or Quick Sync; x264 fallback |
 
 ## Roadmap
 
 - VOD playlist with a keyframe index (instant seeks anywhere, no restart).
-- Embedded subtitle tracks (extract to WebVTT) and burn-in for image subs (PGS/VobSub).
-- Hardware encoders (`qsvh264enc`, `nvh264enc`, `amfh264enc`).
+- Burn-in for image subtitles (PGS/VobSub/DVB), e.g. with `dvdspu`; this forces a transcode.
+- Fall back to x264 automatically when a GPU encoder fails at run time.
 - E-AC-3/AC-3 passthrough for TVs and receivers that support it.
 - Probe-based device capability detection instead of model-name heuristics.

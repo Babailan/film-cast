@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use film_cast::controller::Controller;
 use film_cast::discovery::{self, Device};
 use film_cast::plan::{self, Prefs};
+use film_cast::subtitles::SubtitleChoice;
 use film_cast::{DEFAULT_HTTP_PORT, fmt_time};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -36,6 +37,12 @@ enum Command {
         /// Assume a device without HEVC support.
         #[arg(long)]
         no_hevc: bool,
+    },
+    /// List subtitle tracks, or print one as WebVTT.
+    Subs {
+        file: PathBuf,
+        /// Embedded track number to print (see the list).
+        track: Option<usize>,
     },
     /// Convert a file to HLS without a TV, to check the pipeline. Prints the
     /// playlists and conversion speed, then cleans up.
@@ -67,6 +74,10 @@ enum Command {
         /// Audio track number (see `probe`).
         #[arg(short, long)]
         audio: Option<usize>,
+        /// Subtitles: `auto` (a .srt/.vtt next to the video), `off`, `file`,
+        /// or an embedded track number (see `probe`).
+        #[arg(long, default_value = "auto")]
+        subs: String,
         /// Always transcode video to H.264 and audio to AAC.
         #[arg(long)]
         force_transcode: bool,
@@ -79,8 +90,15 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    if let Err(e) = film_cast::locate_gstreamer() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -127,6 +145,32 @@ async fn main() -> Result<()> {
                     }
                 )
             );
+        }
+        Command::Subs { file, track } => {
+            film_cast::init()?;
+            let media = film_cast::media::probe(&file)?;
+            let Some(track) = track else {
+                for o in film_cast::subtitles::options(&media) {
+                    let n = match o.choice {
+                        SubtitleChoice::Embedded(i) => format!("{i:>3}"),
+                        _ => "   ".into(),
+                    };
+                    println!("{n}  {}", o.label);
+                }
+                return Ok(());
+            };
+            film_cast::subtitles::ensure_text(&media, track)?;
+            let t0 = std::time::Instant::now();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let progress = std::sync::atomic::AtomicU64::new(0);
+            let all = film_cast::subtitles::extract_embedded(&media, &cancel, &progress)?;
+            let cues = all[track].clone().unwrap_or_default();
+            eprintln!(
+                "{} cues, read in {:.1}s",
+                cues.len(),
+                t0.elapsed().as_secs_f64()
+            );
+            print!("{}", film_cast::subtitles::to_webvtt(&cues, 0.0));
         }
         Command::TestStream {
             file,
@@ -193,22 +237,24 @@ async fn main() -> Result<()> {
             device,
             start,
             audio,
+            subs,
             force_transcode,
             no_hevc,
             port,
         } => {
             let start = parse_time(&start)?;
+            let subtitle = parse_subs(&subs)?;
             let devices = find_devices(4).await?;
             let Some(dev) = discovery::select(&devices, device.as_deref()).cloned() else {
                 bail!("no matching Cast device found (try `film-cast devices`)");
             };
             let ctl = Controller::start(port).await?;
-            println!("Casting to {} — HTTP port {}", dev.name, ctl.port());
+            println!("Casting to {} â€” HTTP port {}", dev.name, ctl.port());
             let prefs = Prefs {
                 force_transcode,
                 no_hevc,
                 audio_index: audio,
-                ..Default::default()
+                subtitle,
             };
             ctl.cast(dev, file, start, prefs).await?;
             run_console(ctl).await?;
@@ -218,7 +264,7 @@ async fn main() -> Result<()> {
 }
 
 async fn find_devices(timeout: u64) -> Result<Vec<Device>> {
-    eprintln!("Looking for Cast devices…");
+    eprintln!("Looking for Cast devicesâ€¦");
     tokio::task::spawn_blocking(move || discovery::discover(Duration::from_secs(timeout))).await?
 }
 
@@ -232,7 +278,7 @@ fn parse_time(s: &str) -> Result<f64> {
 
 async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
     println!(
-        "Keys: [p] pause/resume  [s <time>] seek  [+N/-N] skip seconds  [v <0-100>] volume  [q] stop"
+        "Keys: [p] pause/resume  [s <time>] seek  [+N/-N] skip seconds  [v <0-100>] volume  [t <n|off|file>] subtitles  [a <n>] audio  [q] stop"
     );
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut status = ctl.status();
@@ -248,6 +294,8 @@ async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
                     ["p"] => ctl.toggle_pause().await,
                     ["s", t] => match parse_time(t) { Ok(t) => ctl.seek(t).await, Err(e) => Err(e) },
                     ["v", v] => match v.parse::<f64>() { Ok(v) => ctl.set_volume(v / 100.0).await, Err(e) => Err(e.into()) },
+                    ["t", t] => match parse_subs(t) { Ok(c) => ctl.set_subtitle(c).await, Err(e) => Err(e) },
+                    ["a", a] => match a.parse::<usize>() { Ok(i) => ctl.set_audio(i).await, Err(e) => Err(e.into()) },
                     [skip] if skip.starts_with('+') || skip.starts_with('-') => match skip.parse::<f64>() {
                         Ok(d) => ctl.seek(pos + d).await,
                         Err(e) => Err(e.into()),
@@ -267,7 +315,7 @@ async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
                     s.duration.map(fmt_time).unwrap_or("?".into()),
                     fmt_time(s.buffered_until),
                     s.plan,
-                    if s.message.is_empty() { String::new() } else { format!("  — {}", s.message) },
+                    if s.message.is_empty() { String::new() } else { format!("  â€” {}", s.message) },
                 );
                 if line != last {
                     println!("{line}");
@@ -278,4 +326,17 @@ async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_subs(s: &str) -> Result<SubtitleChoice> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "auto" => SubtitleChoice::Auto,
+        "off" | "none" => SubtitleChoice::Off,
+        "file" | "external" => SubtitleChoice::External,
+        n => {
+            SubtitleChoice::Embedded(n.parse().map_err(|_| {
+                anyhow::anyhow!("--subs: expected auto, off, file or a track number")
+            })?)
+        }
+    })
 }

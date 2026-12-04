@@ -41,6 +41,33 @@ pub struct AudioStream {
 }
 
 #[derive(Debug, Clone)]
+pub struct SubtitleStream {
+    /// GStreamer stream id, used to find the same stream in a pipeline.
+    pub stream_id: Option<String>,
+    /// Short format name: SRT, ASS, WebVTT, tx3g, PGS, VobSub, DVB…
+    pub format: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    /// Text-based (can be sent as WebVTT). Image formats need burn-in.
+    pub text: bool,
+}
+
+impl SubtitleStream {
+    /// "English — SDH (SRT)"
+    pub fn label(&self) -> String {
+        let lang = self
+            .language
+            .as_deref()
+            .map(crate::subtitles::language_name)
+            .unwrap_or_else(|| "Unknown".into());
+        match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(t) => format!("{lang} — {t} ({})", self.format),
+            None => format!("{lang} ({})", self.format),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub path: PathBuf,
     pub title: String,
@@ -48,6 +75,8 @@ pub struct MediaInfo {
     pub duration: Option<f64>,
     pub video: Option<VideoStream>,
     pub audio: Vec<AudioStream>,
+    /// Embedded subtitle tracks, in container order.
+    pub subtitles: Vec<SubtitleStream>,
 }
 
 impl MediaInfo {
@@ -121,6 +150,26 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         })
         .collect();
 
+    let subtitles = info
+        .subtitle_streams()
+        .into_iter()
+        .map(|s| {
+            let caps = s.caps();
+            let st = caps.as_ref().and_then(|c| c.structure(0));
+            let (format, text) = subtitle_format(st);
+            let title = s
+                .tags()
+                .and_then(|t| t.get::<gst::tags::Title>().map(|v| v.get().to_string()));
+            SubtitleStream {
+                stream_id: s.stream_id().map(|id| id.to_string()),
+                format,
+                language: s.language().map(|l| l.to_string()),
+                title,
+                text,
+            }
+        })
+        .collect();
+
     let title = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -132,6 +181,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         title,
         video,
         audio,
+        subtitles,
     })
     .and_then(|m: MediaInfo| {
         if m.video.is_none() && m.audio.is_empty() {
@@ -140,6 +190,38 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
             Ok(m)
         }
     })
+}
+
+/// Short name and "is text" for subtitle caps.
+pub fn subtitle_format(s: Option<&gst::StructureRef>) -> (String, bool) {
+    let name = s.map(|s| s.name().as_str()).unwrap_or("");
+    let format = s.and_then(|s| s.get::<String>("format").ok());
+    let (f, text) = match name {
+        "text/x-raw" => match format.as_deref() {
+            Some("pango-markup") => ("SRT", true),
+            _ => ("Text", true),
+        },
+        "application/x-ass" => ("ASS", true),
+        "application/x-ssa" => ("SSA", true),
+        "application/x-subtitle-vtt" | "text/vtt" => ("WebVTT", true),
+        "application/x-subtitle" | "application/x-subtitle-srt" => ("SRT", true),
+        "subpicture/x-pgs" => ("PGS", false),
+        "subpicture/x-dvd" => ("VobSub", false),
+        "subpicture/x-dvb" => ("DVB", false),
+        "" => ("unknown", false),
+        other => return (other.to_string(), false),
+    };
+    (f.to_string(), text)
+}
+
+/// Is this pad/stream caps name a subtitle stream?
+pub fn is_subtitle_caps(name: &str) -> bool {
+    name.starts_with("text/")
+        || name.starts_with("subpicture/")
+        || name.starts_with("application/x-ass")
+        || name.starts_with("application/x-ssa")
+        || name.starts_with("application/x-subtitle")
+        || name == "subtitle/x-kate"
 }
 
 fn depth_from_profile(profile: Option<&str>) -> u32 {
@@ -180,6 +262,18 @@ impl std::fmt::Display for MediaInfo {
                 a.codec,
                 a.channels,
                 a.language.as_deref().unwrap_or("")
+            )?;
+        }
+        for (i, s) in self.subtitles.iter().enumerate() {
+            writeln!(
+                f,
+                "  subtitle #{i} {}{}",
+                s.label(),
+                if s.text {
+                    ""
+                } else {
+                    "  [image: not supported yet]"
+                }
             )?;
         }
         Ok(())

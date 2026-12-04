@@ -1,12 +1,450 @@
-//! Sidecar subtitles (.srt / .vtt next to the video) → WebVTT.
+//! Subtitles → WebVTT: sidecar files (.srt / .vtt next to the video) and
+//! text tracks embedded in the container (SRT, ASS/SSA, WebVTT, tx3g).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use crate::media::{MediaInfo, is_subtitle_caps};
 
 #[derive(Debug, Clone)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,
     pub text: String,
+}
+
+/// One subtitle track ready to hand to the TV.
+#[derive(Debug, Clone)]
+pub struct SubTrack {
+    pub name: String,
+    pub language: Option<String>,
+    pub cues: Arc<Vec<Cue>>,
+}
+
+/// Which subtitles to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleChoice {
+    /// The sidecar file if there is one, otherwise none.
+    #[default]
+    Auto,
+    Off,
+    /// The sidecar `.srt` / `.vtt` next to the video.
+    External,
+    /// Embedded track, index into `MediaInfo::subtitles`.
+    Embedded(usize),
+}
+
+/// English name for an ISO 639-1/-2 code ("en", "eng" → "English").
+pub fn language_name(code: &str) -> String {
+    let c = code.to_ascii_lowercase();
+    let name = match c.as_str() {
+        "en" | "eng" => "English",
+        "es" | "spa" => "Spanish",
+        "fr" | "fre" | "fra" => "French",
+        "de" | "ger" | "deu" => "German",
+        "it" | "ita" => "Italian",
+        "pt" | "por" => "Portuguese",
+        "nl" | "dut" | "nld" => "Dutch",
+        "sv" | "swe" => "Swedish",
+        "no" | "nor" | "nb" | "nob" => "Norwegian",
+        "da" | "dan" => "Danish",
+        "fi" | "fin" => "Finnish",
+        "pl" | "pol" => "Polish",
+        "cs" | "cze" | "ces" => "Czech",
+        "hu" | "hun" => "Hungarian",
+        "ro" | "rum" | "ron" => "Romanian",
+        "el" | "gre" | "ell" => "Greek",
+        "tr" | "tur" => "Turkish",
+        "ru" | "rus" => "Russian",
+        "uk" | "ukr" => "Ukrainian",
+        "ar" | "ara" => "Arabic",
+        "he" | "heb" => "Hebrew",
+        "hi" | "hin" => "Hindi",
+        "th" | "tha" => "Thai",
+        "vi" | "vie" => "Vietnamese",
+        "id" | "ind" => "Indonesian",
+        "ms" | "may" | "msa" => "Malay",
+        "tl" | "tgl" | "fil" => "Filipino",
+        "zh" | "chi" | "zho" => "Chinese",
+        "ja" | "jpn" => "Japanese",
+        "ko" | "kor" => "Korean",
+        "und" => "Unknown",
+        _ => return code.to_string(),
+    };
+    name.to_string()
+}
+
+/// Read every text subtitle track embedded in `media` in one pass over the
+/// file. Returns cues per entry of `media.subtitles` (`None` for image
+/// formats). `progress` receives the furthest file position read, in ns.
+/// Blocking: the whole file is demuxed (no decoding), so this runs at
+/// roughly disk speed.
+pub fn extract_embedded(
+    media: &MediaInfo,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<Vec<Option<Vec<Cue>>>> {
+    let n = media.subtitles.len();
+    let wanted: Vec<bool> = media.subtitles.iter().map(|s| s.text).collect();
+    if !wanted.iter().any(|w| *w) {
+        return Ok(vec![None; n]);
+    }
+
+    let pipeline = gst::Pipeline::new();
+    let src = gst::ElementFactory::make("filesrc")
+        .property("location", media.path.to_string_lossy().to_string())
+        .build()?;
+    let parse = gst::ElementFactory::make("parsebin").build()?;
+    pipeline.add_many([&src, &parse])?;
+    src.link(&parse)?;
+
+    type Raw = Vec<(Option<f64>, Option<f64>, String)>;
+    let collected: Arc<Mutex<Vec<Raw>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
+    let seen_subs = Arc::new(Mutex::new(0usize));
+    let progress_ns = Arc::new(AtomicU64::new(0));
+    {
+        let ids: Vec<Option<String>> = media
+            .subtitles
+            .iter()
+            .map(|s| s.stream_id.clone())
+            .collect();
+        let (collected, progress_ns, weak) =
+            (collected.clone(), progress_ns.clone(), pipeline.downgrade());
+        parse.connect_pad_added(move |_, pad| {
+            let Some(pipeline) = weak.upgrade() else {
+                return;
+            };
+            let caps = pad
+                .current_caps()
+                .or_else(|| pad.stream().and_then(|s| s.caps()))
+                .unwrap_or_else(|| pad.query_caps(None));
+            let st = caps.structure(0);
+            let name = st.map(|s| s.name().to_string()).unwrap_or_default();
+
+            // Which embedded subtitle is this? Match by stream id, else by order.
+            let index = if is_subtitle_caps(&name) {
+                let id = pad
+                    .stream()
+                    .and_then(|s| s.stream_id())
+                    .map(|s| s.to_string());
+                let by_id = id.and_then(|id| ids.iter().position(|i| i.as_deref() == Some(&id)));
+                let mut seen = seen_subs.lock().unwrap();
+                let i = by_id.unwrap_or(*seen);
+                *seen += 1;
+                (i < wanted.len() && wanted[i]).then_some(i)
+            } else {
+                None
+            };
+            let kind = TextKind::from_caps(&name, st);
+
+            let collected = collected.clone();
+            let progress_ns = progress_ns.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
+                    if let Some(pts) = buf.pts() {
+                        progress_ns.fetch_max(pts.nseconds(), Ordering::Relaxed);
+                    }
+                    if let Some(i) = index
+                        && let Ok(map) = buf.map_readable()
+                    {
+                        let raw = String::from_utf8_lossy(map.as_slice());
+                        let text = kind.to_vtt(raw.trim_end_matches('\0'));
+                        if !text.trim().is_empty() {
+                            collected.lock().unwrap()[i].push((
+                                buf.pts().map(|t| t.seconds_f64()),
+                                buf.duration().map(|t| t.seconds_f64()),
+                                text,
+                            ));
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+            if let Ok(sink) = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .property("async", false)
+                .build()
+                && pipeline.add(&sink).is_ok()
+            {
+                let _ = sink.sync_state_with_parent();
+                let _ = pad.link(&sink.static_pad("sink").unwrap());
+            }
+        });
+    }
+
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| anyhow!("pipeline has no bus"))?;
+    pipeline
+        .set_state(gst::State::Playing)
+        .context("could not read the file's subtitles")?;
+    let result = loop {
+        if cancel.load(Ordering::Relaxed) {
+            break Err(anyhow!("cancelled"));
+        }
+        progress.store(progress_ns.load(Ordering::Relaxed), Ordering::Relaxed);
+        let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+            continue;
+        };
+        match msg.view() {
+            gst::MessageView::Eos(_) => break Ok(()),
+            gst::MessageView::Error(e) => break Err(anyhow!("{}", e.error())),
+            _ => {}
+        }
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    result?;
+
+    let collected = std::mem::take(&mut *collected.lock().unwrap());
+    Ok(collected
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw)| media.subtitles[i].text.then(|| finish_cues(raw)))
+        .collect())
+}
+
+/// Turn (pts, duration, text) samples into ordered cues with an end time.
+fn finish_cues(mut raw: Vec<(Option<f64>, Option<f64>, String)>) -> Vec<Cue> {
+    raw.retain(|r| r.0.is_some());
+    raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let starts: Vec<f64> = raw.iter().map(|r| r.0.unwrap()).collect();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (pts, dur, text))| {
+            let start = pts.unwrap();
+            let end = match dur.filter(|d| *d > 0.0) {
+                Some(d) => start + d,
+                None => starts
+                    .get(i + 1)
+                    .copied()
+                    .filter(|n| *n > start)
+                    .unwrap_or(start + 4.0)
+                    .min(start + 8.0),
+            };
+            Cue { start, end, text }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum TextKind {
+    Plain,
+    Pango,
+    Ass,
+    Vtt,
+}
+
+impl TextKind {
+    fn from_caps(name: &str, s: Option<&gst::StructureRef>) -> Self {
+        match name {
+            "application/x-ass" | "application/x-ssa" => TextKind::Ass,
+            "application/x-subtitle-vtt" | "text/vtt" => TextKind::Vtt,
+            "text/x-raw"
+                if s.and_then(|s| s.get::<String>("format").ok()).as_deref()
+                    == Some("pango-markup") =>
+            {
+                TextKind::Pango
+            }
+            _ => TextKind::Plain,
+        }
+    }
+
+    fn to_vtt(self, raw: &str) -> String {
+        match self {
+            TextKind::Plain => escape(raw),
+            TextKind::Vtt => raw.trim().to_string(),
+            TextKind::Pango => keep_basic_tags(raw),
+            TextKind::Ass => ass_to_vtt(raw),
+        }
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Keep `<i>`, `<b>`, `<u>` (and their closing tags); drop every other tag.
+fn keep_basic_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            out.push_str("&lt;");
+            rest = &rest[open + 1..];
+            continue;
+        };
+        let tag = &rest[open + 1..open + close];
+        let bare = tag.trim_start_matches('/').trim().to_ascii_lowercase();
+        if matches!(bare.as_str(), "i" | "b" | "u") {
+            out.push('<');
+            out.push_str(&tag.to_ascii_lowercase());
+            out.push('>');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    escape_bare_amps(out.trim())
+}
+
+/// `&` that does not start an entity (`&amp;`, `&#39;`…) becomes `&amp;`.
+fn escape_bare_amps(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c == '&' {
+            let tail = &s[i + 1..];
+            let entity = tail
+                .find(';')
+                .filter(|&n| n > 0 && n <= 8)
+                .is_some_and(|n| {
+                    tail[..n]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '#')
+                });
+            out.push_str(if entity { "&" } else { "&amp;" });
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Matroska ASS block: `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
+/// Also accepts a bare `Dialogue:` line or plain text.
+fn ass_to_vtt(raw: &str) -> String {
+    let line = raw.trim();
+    let text = if let Some(d) = line.strip_prefix("Dialogue:") {
+        d.splitn(10, ',').nth(9).unwrap_or("")
+    } else {
+        let parts: Vec<&str> = line.splitn(9, ',').collect();
+        if parts.len() == 9 && parts[0].trim().parse::<i64>().is_ok() {
+            parts[8]
+        } else {
+            line
+        }
+    };
+    // Italic/bold overrides survive as tags; everything else in {…} is dropped.
+    let mut out = String::new();
+    let mut italic = false;
+    let mut bold = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                let mut block = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    block.push(c);
+                }
+                for tag in block.split('\\') {
+                    match tag {
+                        "i1" if !italic => {
+                            out.push_str("<i>");
+                            italic = true;
+                        }
+                        "i0" if italic => {
+                            out.push_str("</i>");
+                            italic = false;
+                        }
+                        "b1" if !bold => {
+                            out.push_str("<b>");
+                            bold = true;
+                        }
+                        "b0" if bold => {
+                            out.push_str("</b>");
+                            bold = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            '\\' => match chars.peek() {
+                Some('N') | Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('h') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                _ => out.push('\\'),
+            },
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    if bold {
+        out.push_str("</b>");
+    }
+    if italic {
+        out.push_str("</i>");
+    }
+    out.trim().to_string()
+}
+
+/// One entry of a subtitle menu.
+#[derive(Debug, Clone)]
+pub struct SubtitleOption {
+    pub choice: SubtitleChoice,
+    pub label: String,
+    /// False for image subtitles (listed, but cannot be shown yet).
+    pub available: bool,
+}
+
+/// Everything a user can pick for `media`: Off, the sidecar file if any,
+/// then every embedded track.
+pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
+    let mut out = vec![SubtitleOption {
+        choice: SubtitleChoice::Off,
+        label: "Off".into(),
+        available: true,
+    }];
+    if let Some(p) = find_sidecar(&media.path) {
+        out.push(SubtitleOption {
+            choice: SubtitleChoice::External,
+            label: format!(
+                "File: {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            available: true,
+        });
+    }
+    for (i, s) in media.subtitles.iter().enumerate() {
+        out.push(SubtitleOption {
+            choice: SubtitleChoice::Embedded(i),
+            label: if s.text {
+                s.label()
+            } else {
+                format!("{} — image, not supported yet", s.label())
+            },
+            available: s.text,
+        });
+    }
+    out
+}
+
+/// Fail early with a clear message for image-based tracks.
+pub fn ensure_text(media: &MediaInfo, index: usize) -> Result<()> {
+    match media.subtitles.get(index) {
+        None => bail!("the file has no subtitle track #{index}"),
+        Some(s) if !s.text => bail!(
+            "subtitle track #{index} ({}) is an image format; only text subtitles can be shown for now",
+            s.label()
+        ),
+        Some(_) => Ok(()),
+    }
 }
 
 /// `movie.srt`, `movie.en.srt`, `movie.vtt`… next to `video`.
@@ -128,5 +566,41 @@ mod tests {
         let vtt = to_webvtt(&cues, 30.0);
         assert!(!vtt.contains("Hello"));
         assert!(vtt.contains("00:00:30.000 --> 00:00:32.250\nLater"));
+    }
+
+    #[test]
+    fn ass_block_to_vtt() {
+        assert_eq!(
+            ass_to_vtt("12,0,Default,,0,0,0,,{\\an8}Hello\\N{\\i1}world{\\i0} & you"),
+            "Hello\n<i>world</i> &amp; you"
+        );
+        assert_eq!(
+            ass_to_vtt("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi, there"),
+            "Hi, there"
+        );
+    }
+
+    #[test]
+    fn pango_keeps_basic_tags() {
+        assert_eq!(
+            keep_basic_tags("<span foreground=\"red\"><i>Hey</i></span> &amp; <B>yo</B>"),
+            "<i>Hey</i> &amp; <b>yo</b>"
+        );
+        assert_eq!(
+            keep_basic_tags("Tom & Jerry &lt;3"),
+            "Tom &amp; Jerry &lt;3"
+        );
+    }
+
+    #[test]
+    fn cues_get_end_times() {
+        let c = finish_cues(vec![
+            (Some(5.0), None, "b".into()),
+            (Some(1.0), Some(2.0), "a".into()),
+            (Some(30.0), None, "c".into()),
+        ]);
+        assert_eq!((c[0].start, c[0].end), (1.0, 3.0));
+        assert_eq!((c[1].start, c[1].end), (5.0, 13.0));
+        assert_eq!((c[2].start, c[2].end), (30.0, 34.0));
     }
 }

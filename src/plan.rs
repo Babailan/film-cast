@@ -38,8 +38,7 @@ pub struct Prefs {
     pub force_transcode: bool,
     pub no_hevc: bool,
     pub audio_index: Option<usize>,
-    /// Upper bound for transcoded video height (default 1080).
-    pub max_transcode_height: Option<u32>,
+    pub subtitle: crate::subtitles::SubtitleChoice,
 }
 
 pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
@@ -84,16 +83,10 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
             VideoAction::Copy(v.codec.clone())
         } else {
             reasons.extend(why);
-            let max_h = prefs
-                .max_transcode_height
-                .unwrap_or(1080)
-                .min(caps.max_height);
-            let (w, h) = fit(v.width, v.height, max_h);
-            let kbps = match h {
-                h if h > 1080 => 16_000,
-                h if h > 720 => 8_000,
-                _ => 4_500,
-            };
+            // Keep the source resolution; scale down only past what the
+            // device can display.
+            let (w, h) = fit(v.width, v.height, caps.max_height);
+            let kbps = transcode_kbps(w, h, v.fps, media.avg_kbps());
             VideoAction::TranscodeH264 {
                 width: w,
                 height: h,
@@ -129,6 +122,19 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
         audio_index,
         reasons,
     }
+}
+
+/// H.264 bitrate for a full-quality transcode: ~0.15 bit per pixel per frame
+/// (1080p24 ≈ 7.5 Mbit/s, 2160p24 ≈ 30 Mbit/s), never far above the
+/// source's own bitrate, within 2–40 Mbit/s.
+fn transcode_kbps(w: u32, h: u32, fps: f64, source_kbps: Option<u32>) -> u32 {
+    let fps = if fps > 1.0 { fps.min(60.0) } else { 24.0 };
+    let by_pixels = (w as f64 * h as f64 * fps * 0.15 / 1000.0) as u32;
+    let capped = match source_kbps {
+        Some(s) if s > 0 => by_pixels.min(s.saturating_mul(3) / 2),
+        _ => by_pixels,
+    };
+    capped.clamp(2_000, 40_000)
 }
 
 /// Scale to at most `max_h` lines keeping aspect ratio; even dimensions.
@@ -199,7 +205,26 @@ mod tests {
                 language: None,
                 caps: String::new(),
             }],
+            subtitles: vec![],
         }
+    }
+
+    #[test]
+    fn transcode_keeps_source_resolution() {
+        // VP9 4K on a 4K device: converted, but still 2160p.
+        let p = plan(
+            &media(VideoCodec::Other("x-vp9".into()), 8, 2160, AudioCodec::Aac),
+            GTV,
+            &Prefs::default(),
+        );
+        assert!(matches!(
+            p.video,
+            Some(VideoAction::TranscodeH264 {
+                width: 3840,
+                height: 2160,
+                ..
+            })
+        ));
     }
     const GTV: DeviceCaps = DeviceCaps {
         hevc: true,

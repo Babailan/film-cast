@@ -77,6 +77,8 @@ pub struct PlayerStatus {
     /// End of the range the player will seek in, for streams it treats as
     /// live (growing playlists). Seeks past it are clamped by the device.
     pub seekable_end: Option<f64>,
+    /// Text tracks currently shown (as reported by the device).
+    pub active_tracks: Vec<i64>,
     pub volume: Option<f64>,
     pub muted: bool,
 }
@@ -316,6 +318,11 @@ impl CastClient {
         )
         .await
     }
+    /// Show text track `track_ids` (empty = subtitles off).
+    pub async fn set_active_tracks(&self, track_ids: &[i64]) -> Result<()> {
+        self.media_command(json!({"type": "EDIT_TRACKS_INFO", "activeTrackIds": track_ids}))
+            .await
+    }
     pub async fn get_media_status(&self) -> Result<()> {
         let tid = self.transport()?;
         self.request(&tid, NS_MEDIA, json!({"type": "GET_STATUS"}))
@@ -386,6 +393,11 @@ fn handle_incoming(
                 s.current_time = t;
             }
             s.seekable_end = st["liveSeekableRange"]["end"].as_f64();
+            if let Some(ids) = st["activeTrackIds"].as_array() {
+                s.active_tracks = ids.iter().filter_map(Value::as_i64).collect();
+            } else if st["playerState"].is_string() {
+                s.active_tracks.clear();
+            }
         });
     }
     if kind == "RECEIVER_STATUS" {
