@@ -1,0 +1,93 @@
+# film-cast architecture
+
+film-cast casts local video files to Google Cast devices (Chromecast, Google TV,
+Android TV, TVs with Cast built in). It converts the file on the fly into an
+HLS stream and serves it from a small HTTP server on your computer; the TV
+pulls the stream from there.
+
+## Pipeline at a glance
+
+```
+            mDNS _googlecast._tcp
+ [discovery] ───────────────────────────────► Google TV
+      │                                          ▲   │
+      ▼                                          │   │ GET master.m3u8,
+ [media probe] ─► [stream plan] ─► [HLS session] │   │ video.m3u8, audio.m3u8,
+   GStreamer        copy or          GStreamer   │   │ *.m4s, subs.vtt
+   Discoverer       transcode        pipeline    │   ▼
+                                         │     [HTTP server :42080]
+                                         ▼           ▲
+                                   temp dir ─────────┘
+ [cast client] ── TLS :8009, Cast v2 (protobuf frames) ──► LAUNCH CC1AD845,
+                                                           LOAD, SEEK, PAUSE…
+```
+
+1. **Discovery** (`src/discovery.rs`): browses mDNS for `_googlecast._tcp.local.`
+   and reads the device's friendly name (`fn`) and model (`md`) from its TXT record.
+2. **Media probe** (`src/media.rs`): GStreamer `Discoverer` reads the container,
+   video codec, profile, bit depth, size, frame rate, interlacing, audio tracks
+   and duration.
+3. **Stream plan** (`src/plan.rs`): decides per stream whether to **copy**
+   (remux only) or **transcode**, using Google's published Cast media support.
+   - Video is copied for 8-bit H.264 up to the device's resolution, and for HEVC
+     (including 10-bit) when the device supports it. Everything else (VP9,
+     AV1, MPEG-2, VC-1, interlaced, over 60 fps, 10-bit H.264) is transcoded
+     to H.264 with x264.
+   - Audio is copied when it is AAC. AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus and so on
+     are transcoded to stereo AAC, 192 kbit/s.
+4. **HLS session** (`src/hls.rs`): one GStreamer pipeline per playback:
+   `filesrc → parsebin → (copy: h264parse/h265parse | transcode: decodebin →
+   videoconvert → videoscale → x264enc) → hlscmafsink` for video and a matching
+   AAC branch to a second `hlscmafsink` for audio. Output is CMAF/fMP4
+   segments (4 s target) plus `EVENT` playlists. film-cast writes `master.m3u8`
+   itself, with an `EXT-X-MEDIA` audio group and the real `CODECS` string read
+   from the negotiated caps.
+5. **HTTP server** (`src/server.rs`): axum on `0.0.0.0:42080`, routes
+   `/s/{session}/{file}`, permissive CORS. The Cast receiver fetches playlists,
+   segments and subtitles through XHR, so CORS is required.
+6. **Cast client** (`src/cast.rs`): Cast v2 over TLS on port 8009, with
+   length-prefixed protobuf `CastMessage` frames and JSON payloads.
+   CONNECT → heartbeat PING/PONG → `LAUNCH` Default Media Receiver →
+   CONNECT to its `transportId` → `LOAD` with `contentType:
+   application/x-mpegURL`, `hlsSegmentFormat: fmp4`, `hlsVideoSegmentFormat:
+   fmp4`, `streamType: BUFFERED`, subtitle `tracks`.
+7. **Controller** (`src/controller.rs`) ties it together:
+   - **Pacing:** pauses the pipeline when it is more than 90 s ahead of the TV and
+     resumes it under 45 s, so a 60 GB remux does not fill the disk at full speed.
+   - **Seeking:** inside the range the TV can seek in, it sends a Cast `SEEK`.
+     Otherwise it starts a new session at the target time and LOADs it again.
+     The TV's player treats the growing `EVENT` playlist as live, and its live
+     edge advances in real time from LOAD, not with conversion. So it clamps
+     forward seeks even when the segments exist (observed on a Google TV device).
+     film-cast uses the receiver's `liveSeekableRange` when it reports one, and
+     otherwise checks where the seek landed. A full VOD playlist (roadmap)
+     removes this restart.
+   - **Fallback:** if the TV rejects the LOAD of an HEVC copy, it retries with an H.264 transcode.
+8. **Subtitles** (`src/subtitles.rs`): sidecar `.srt` / `.vtt` next to the
+   video are converted to WebVTT, shifted to the session's start time, and
+   attached as a Cast text track.
+
+Front ends: `film-cast` (CLI) and `film-cast-gui` (egui desktop app).
+Both drive the same `Controller`.
+
+## How this relates to Airflow
+
+The design was informed by observing how the commercial Airflow app behaves:
+its module layout, log output and public protocol strings. No Airflow code,
+receiver app IDs, private namespaces, names or assets are used. Differences:
+
+| | Airflow | film-cast |
+|---|---|---|
+| Processes | UI, server, transcoder and analyzer as separate processes over named-pipe IPC | one process; tokio tasks plus GStreamer threads |
+| Receiver | private custom receiver (hls.js) | Google's public Default Media Receiver |
+| Playlist | full VOD playlist up front; each segment transcoded on demand | progressive `EVENT` playlist; seek outside the produced range restarts the session |
+| Segments | MPEG-TS or fMP4 | fMP4/CMAF only |
+| HW encode | Intel Quick Sync | not yet (x264 only) |
+
+## Roadmap
+
+- VOD playlist with a keyframe index (instant seeks anywhere, no restart).
+- Embedded subtitle tracks (extract to WebVTT) and burn-in for image subs (PGS/VobSub).
+- Hardware encoders (`qsvh264enc`, `nvh264enc`, `amfh264enc`).
+- E-AC-3/AC-3 passthrough for TVs and receivers that support it.
+- Probe-based device capability detection instead of model-name heuristics.

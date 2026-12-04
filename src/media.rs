@@ -1,0 +1,187 @@
+//! Probe a file with GStreamer's Discoverer.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer_pbutils as pbutils;
+use gstreamer_pbutils::prelude::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioCodec {
+    Aac,
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoStream {
+    pub codec: VideoCodec,
+    pub profile: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub bit_depth: u32,
+    pub interlaced: bool,
+    pub caps: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioStream {
+    pub codec: AudioCodec,
+    pub channels: u32,
+    pub language: Option<String>,
+    pub caps: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub path: PathBuf,
+    pub title: String,
+    pub size_bytes: u64,
+    pub duration: Option<f64>,
+    pub video: Option<VideoStream>,
+    pub audio: Vec<AudioStream>,
+}
+
+impl MediaInfo {
+    /// Rough average bitrate of the whole file, in kbit/s.
+    pub fn avg_kbps(&self) -> Option<u32> {
+        let d = self.duration.filter(|d| *d > 1.0)?;
+        Some((self.size_bytes as f64 * 8.0 / d / 1000.0) as u32)
+    }
+}
+
+pub fn probe(path: &Path) -> Result<MediaInfo> {
+    let path =
+        std::path::absolute(path).with_context(|| format!("cannot open {}", path.display()))?;
+    if !path.is_file() {
+        bail!("{} is not a file", path.display());
+    }
+    let uri = gst::glib::filename_to_uri(&path, None)?;
+    let discoverer = pbutils::Discoverer::new(gst::ClockTime::from_seconds(30))?;
+    let info = discoverer
+        .discover_uri(&uri)
+        .with_context(|| format!("could not read media info from {}", path.display()))?;
+
+    let video = info.video_streams().into_iter().next().map(|v| {
+        let caps = v.caps().ok_or(()).ok();
+        let s = caps.as_ref().and_then(|c| c.structure(0));
+        let name = s.map(|s| s.name().as_str()).unwrap_or("");
+        let profile = s.and_then(|s| s.get::<String>("profile").ok());
+        let codec = match name {
+            "video/x-h264" => VideoCodec::H264,
+            "video/x-h265" => VideoCodec::Hevc,
+            other => VideoCodec::Other(other.trim_start_matches("video/").to_string()),
+        };
+        let bit_depth = s
+            .and_then(|s| s.get::<u32>("bit-depth-luma").ok())
+            .unwrap_or_else(|| depth_from_profile(profile.as_deref()));
+        let fr = v.framerate();
+        let fps = if fr.denom() > 0 {
+            fr.numer() as f64 / fr.denom() as f64
+        } else {
+            0.0
+        };
+        VideoStream {
+            codec,
+            profile,
+            width: v.width(),
+            height: v.height(),
+            fps,
+            bit_depth,
+            interlaced: v.is_interlaced(),
+            caps: caps.map(|c| c.to_string()).unwrap_or_default(),
+        }
+    });
+
+    let audio = info
+        .audio_streams()
+        .into_iter()
+        .map(|a| {
+            let caps = a.caps();
+            let s = caps.as_ref().and_then(|c| c.structure(0));
+            let name = s.map(|s| s.name().as_str()).unwrap_or("");
+            let codec = match (name, s.and_then(|s| s.get::<i32>("mpegversion").ok())) {
+                ("audio/mpeg", Some(2 | 4)) => AudioCodec::Aac,
+                (other, _) => AudioCodec::Other(other.trim_start_matches("audio/").to_string()),
+            };
+            AudioStream {
+                codec,
+                channels: a.channels(),
+                language: a.language().map(|l| l.to_string()),
+                caps: caps.map(|c| c.to_string()).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(MediaInfo {
+        size_bytes: std::fs::metadata(&path)?.len(),
+        duration: info.duration().map(|d| d.seconds_f64()),
+        path,
+        title,
+        video,
+        audio,
+    })
+    .and_then(|m: MediaInfo| {
+        if m.video.is_none() && m.audio.is_empty() {
+            Err(anyhow!("no playable audio or video streams found"))
+        } else {
+            Ok(m)
+        }
+    })
+}
+
+fn depth_from_profile(profile: Option<&str>) -> u32 {
+    match profile {
+        Some(p) if p.contains("12") => 12,
+        Some(p) if p.contains("10") => 10,
+        _ => 8,
+    }
+}
+
+impl std::fmt::Display for MediaInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.path.display())?;
+        writeln!(
+            f,
+            "  duration {}  size {:.1} GB  ~{} kbit/s",
+            self.duration.map(crate::fmt_time).unwrap_or("?".into()),
+            self.size_bytes as f64 / 1e9,
+            self.avg_kbps().unwrap_or(0)
+        )?;
+        if let Some(v) = &self.video {
+            writeln!(
+                f,
+                "  video {:?} {} {}x{} {:.3} fps {}-bit{}",
+                v.codec,
+                v.profile.as_deref().unwrap_or(""),
+                v.width,
+                v.height,
+                v.fps,
+                v.bit_depth,
+                if v.interlaced { " interlaced" } else { "" }
+            )?;
+        }
+        for (i, a) in self.audio.iter().enumerate() {
+            writeln!(
+                f,
+                "  audio #{i} {:?} {} ch {}",
+                a.codec,
+                a.channels,
+                a.language.as_deref().unwrap_or("")
+            )?;
+        }
+        Ok(())
+    }
+}

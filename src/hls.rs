@@ -1,0 +1,683 @@
+//! One playback session: a GStreamer pipeline that turns a file into CMAF
+//! HLS (separate video and audio renditions) in a temporary directory.
+//!
+//! ```text
+//! filesrc ─ parsebin ─┬─ video: copy  → h264parse|h265parse → queue ──────────────┐
+//!                     │         xcode → queue → decodebin → [deinterlace] →       │→ hlscmafsink (v.m3u8)
+//!                     │                 videoconvert → videoscale → x264enc → ... ┘
+//!                     ├─ audio #n: copy  → aacparse → queue ─────────────────────┐
+//!                     │            xcode → queue → decodebin → audioconvert →     │→ hlscmafsink (a.m3u8)
+//!                     │                    audioresample → AAC encoder → ...     ┘
+//!                     └─ everything else → fakesink
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_pbutils as pbutils;
+
+use crate::media::{MediaInfo, VideoCodec};
+use crate::plan::{AudioAction, StreamPlan, VideoAction};
+
+pub const TARGET_SEGMENT_SECS: u32 = 4;
+pub const MASTER: &str = "master.m3u8";
+pub const SUBTITLES: &str = "subs.vtt";
+const VIDEO_PL: &str = "v.m3u8";
+const AUDIO_PL: &str = "a.m3u8";
+
+#[derive(Debug, Default, Clone)]
+pub struct SessionState {
+    pub error: Option<String>,
+    pub eos: bool,
+}
+
+pub struct Session {
+    pub id: String,
+    pub dir: PathBuf,
+    /// Requested start position in the source file, in seconds.
+    pub offset: f64,
+    /// Where the demuxer actually landed (keyframe at or before `offset`).
+    actual_start: Arc<Mutex<Option<f64>>>,
+    pub plan: StreamPlan,
+    pipeline: gst::Pipeline,
+    vsink: Option<gst::Element>,
+    asink: Option<gst::Element>,
+    state: Arc<Mutex<SessionState>>,
+    stop: Arc<AtomicBool>,
+    paused: AtomicBool,
+    est_kbps: u32,
+    language: Option<String>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    video_done: bool,
+    audio_seen: usize,
+}
+
+impl Session {
+    pub fn start(
+        media: &MediaInfo,
+        plan: &StreamPlan,
+        root: &Path,
+        offset: f64,
+    ) -> Result<Arc<Session>> {
+        let id = format!(
+            "{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let dir = root.join(&id);
+        std::fs::create_dir_all(&dir)?;
+
+        let pipeline = gst::Pipeline::new();
+        let src = make("filesrc")?;
+        src.set_property("location", media.path.to_string_lossy().to_string());
+        let parse = make("parsebin")?;
+        pipeline.add_many([&src, &parse])?;
+        src.link(&parse)?;
+
+        let vsink = plan
+            .video
+            .as_ref()
+            .map(|_| cmaf_sink(&pipeline, &dir, "v"))
+            .transpose()?;
+        let asink = plan
+            .audio
+            .as_ref()
+            .map(|_| cmaf_sink(&pipeline, &dir, "a"))
+            .transpose()?;
+
+        let fps = media
+            .video
+            .as_ref()
+            .map(|v| v.fps)
+            .filter(|f| *f > 1.0)
+            .unwrap_or(24.0);
+        let links = Arc::new(Mutex::new(LinkState::default()));
+        let seeking = offset > 0.5;
+        let actual_start = Arc::new(Mutex::new(if seeking { None } else { Some(0.0) }));
+        {
+            let weak = pipeline.downgrade();
+            let plan = plan.clone();
+            let (vsink, asink) = (vsink.clone(), asink.clone());
+            let actual_start = actual_start.clone();
+            parse.connect_pad_added(move |_, pad| {
+                let Some(pipeline) = weak.upgrade() else {
+                    return;
+                };
+                if seeking {
+                    gate_until_seeked(pad, actual_start.clone());
+                }
+                let mut links = links.lock().unwrap();
+                if let Err(e) = on_pad(
+                    &pipeline,
+                    pad,
+                    &plan,
+                    fps,
+                    vsink.as_ref(),
+                    asink.as_ref(),
+                    &mut links,
+                ) {
+                    tracing::error!("linking {} failed: {e:#}", pad.name());
+                    let _ = pipeline.post_message(
+                        gst::message::Error::builder(
+                            gst::CoreError::Negotiation,
+                            &format!("{e:#}"),
+                        )
+                        .build(),
+                    );
+                }
+            });
+        }
+        if seeking {
+            // Muxers refuse pipeline-level seeks, so seek the demuxer directly
+            // through the first stream pad; the gates drop everything until
+            // the post-seek segment arrives on each pad.
+            let sent = Arc::new(AtomicBool::new(false));
+            parse.connect_pad_added(move |_, pad| {
+                if sent.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let pad = pad.clone();
+                std::thread::spawn(move || {
+                    let seek = gst::event::Seek::new(
+                        1.0,
+                        gst::SeekFlags::FLUSH
+                            | gst::SeekFlags::KEY_UNIT
+                            | gst::SeekFlags::SNAP_BEFORE,
+                        gst::SeekType::Set,
+                        gst::ClockTime::from_seconds_f64(offset),
+                        gst::SeekType::None,
+                        gst::ClockTime::NONE,
+                    );
+                    if !pad.send_event(seek) {
+                        tracing::error!("demuxer refused to seek to {offset}s");
+                    }
+                });
+            });
+        }
+
+        let state = Arc::new(Mutex::new(SessionState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_bus_watch(&pipeline, state.clone(), stop.clone())?;
+
+        let est_kbps = estimate_kbps(media, plan);
+        let session = Arc::new(Session {
+            id,
+            dir,
+            offset,
+            actual_start,
+            plan: plan.clone(),
+            pipeline,
+            vsink,
+            asink,
+            state,
+            stop,
+            paused: AtomicBool::new(false),
+            est_kbps,
+            language: media
+                .audio
+                .get(plan.audio_index)
+                .and_then(|a| a.language.clone()),
+        });
+
+        tracing::info!(id = %session.id, offset, "starting session: {plan}");
+        session
+            .pipeline
+            .set_state(gst::State::Playing)
+            .context("pipeline would not start")?;
+        Ok(session)
+    }
+
+    /// Source-file time of the first frame in this session (known once data flows).
+    pub fn start_time(&self) -> f64 {
+        self.actual_start.lock().unwrap().unwrap_or(self.offset)
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state.lock().unwrap().clone()
+    }
+
+    /// Seconds of media available in every rendition's playlist.
+    pub fn produced_secs(&self) -> f64 {
+        let mut secs = f64::INFINITY;
+        if self.vsink.is_some() {
+            secs = secs.min(playlist_secs(&self.dir.join(VIDEO_PL)));
+        }
+        if self.asink.is_some() {
+            secs = secs.min(playlist_secs(&self.dir.join(AUDIO_PL)));
+        }
+        if secs.is_finite() { secs } else { 0.0 }
+    }
+
+    /// Pause or resume the pipeline to keep it a bounded distance ahead of the player.
+    pub fn set_throttled(&self, throttled: bool) {
+        if self.paused.swap(throttled, Ordering::SeqCst) != throttled {
+            let target = if throttled {
+                gst::State::Paused
+            } else {
+                gst::State::Playing
+            };
+            tracing::debug!(id = %self.id, ?target, "pacing");
+            let _ = self.pipeline.set_state(target);
+        }
+    }
+
+    /// Wait until at least `min_secs` are segmented (or the file ended), then
+    /// write the master playlist.
+    pub async fn wait_ready(&self, min_secs: f64, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let st = self.state();
+            if let Some(e) = st.error {
+                bail!("conversion failed: {e}");
+            }
+            if self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0) {
+                return self.write_master();
+            }
+            if Instant::now() > deadline {
+                bail!(
+                    "conversion is too slow: no playable segments after {}s",
+                    timeout.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    fn write_master(&self) -> Result<()> {
+        let sink_caps = |e: &Option<gst::Element>| {
+            e.as_ref()
+                .and_then(|e| e.static_pad("sink"))
+                .and_then(|p| p.current_caps())
+        };
+        let vcaps = sink_caps(&self.vsink);
+        let acaps = sink_caps(&self.asink);
+        let codec = |caps: &Option<gst::Caps>, fallback: &str| {
+            caps.as_ref()
+                .and_then(|c| pbutils::functions::codec_utils_caps_get_mime_codec(c).ok())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+
+        let mut m = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        let mut codecs = Vec::new();
+        let mut extra = String::new();
+
+        if self.vsink.is_some() {
+            let fallback = match &self.plan.video {
+                Some(VideoAction::Copy(VideoCodec::Hevc)) => "hvc1.2.4.L153.B0",
+                _ => "avc1.640028",
+            };
+            codecs.push(codec(&vcaps, fallback));
+            if let Some(s) = vcaps.as_ref().and_then(|c| c.structure(0))
+                && let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height"))
+            {
+                extra.push_str(&format!(",RESOLUTION={w}x{h}"));
+            }
+        }
+        if self.asink.is_some() {
+            codecs.push(codec(&acaps, "mp4a.40.2"));
+        }
+
+        match (self.vsink.is_some(), self.asink.is_some()) {
+            (true, true) => {
+                let lang = self
+                    .language
+                    .as_deref()
+                    .map(|l| format!(",LANGUAGE=\"{l}\""))
+                    .unwrap_or_default();
+                m.push_str(&format!(
+                    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\"{lang},DEFAULT=YES,AUTOSELECT=YES,URI=\"{AUDIO_PL}\"\n"
+                ));
+                m.push_str(&format!(
+                    "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"{extra},AUDIO=\"aud\"\n{VIDEO_PL}\n",
+                    self.est_kbps * 1000,
+                    codecs.join(",")
+                ));
+            }
+            (true, false) => m.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"{extra}\n{VIDEO_PL}\n",
+                self.est_kbps * 1000,
+                codecs.join(",")
+            )),
+            (false, true) => m.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"\n{AUDIO_PL}\n",
+                self.est_kbps * 1000,
+                codecs.join(",")
+            )),
+            (false, false) => bail!("nothing to stream"),
+        }
+        std::fs::write(self.dir.join(MASTER), m)?;
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = std::fs::remove_dir_all(&self.dir);
+        tracing::debug!(id = %self.id, "session closed");
+    }
+}
+
+fn make(factory: &str) -> Result<gst::Element> {
+    gst::ElementFactory::make(factory).build().with_context(|| {
+        format!("GStreamer element '{factory}' is missing; install the complete GStreamer runtime")
+    })
+}
+
+fn cmaf_sink(pipeline: &gst::Pipeline, dir: &Path, prefix: &str) -> Result<gst::Element> {
+    let sink = make("hlscmafsink")?;
+    let p = |name: String| dir.join(name).to_string_lossy().to_string();
+    sink.set_property("init-location", p(format!("{prefix}_init%05d.mp4")));
+    sink.set_property("location", p(format!("{prefix}_%05d.m4s")));
+    sink.set_property("playlist-location", p(format!("{prefix}.m3u8")));
+    sink.set_property("target-duration", TARGET_SEGMENT_SECS);
+    sink.set_property("playlist-length", 0u32);
+    sink.set_property("max-files", 0u32);
+    sink.set_property("sync", false);
+    sink.set_property_from_str("playlist-type", "event");
+    pipeline.add(&sink)?;
+    Ok(sink)
+}
+
+fn on_pad(
+    pipeline: &gst::Pipeline,
+    pad: &gst::Pad,
+    plan: &StreamPlan,
+    fps: f64,
+    vsink: Option<&gst::Element>,
+    asink: Option<&gst::Element>,
+    links: &mut LinkState,
+) -> Result<()> {
+    let caps = stream_caps(pad);
+    let kind = caps
+        .structure(0)
+        .map(|s| s.name().to_string())
+        .unwrap_or_default();
+    tracing::debug!("parsebin pad {}: {kind}", pad.name());
+
+    if kind.starts_with("video/")
+        && !links.video_done
+        && let (Some(action), Some(sink)) = (&plan.video, vsink)
+    {
+        links.video_done = true;
+        let sinkpad = sink
+            .static_pad("sink")
+            .ok_or_else(|| anyhow!("video sink has no pad"))?;
+        return match action {
+            // Containers like MKV carry only PTS; fMP4 needs DTS, which the
+            // timestampers rebuild from the SPS reorder depth.
+            VideoAction::Copy(VideoCodec::Hevc) => link_chain(
+                pipeline,
+                pad,
+                &[make("h265parse")?, make("h265timestamper")?, queue()?],
+                &sinkpad,
+            ),
+            VideoAction::Copy(_) => link_chain(
+                pipeline,
+                pad,
+                &[make("h264parse")?, make("h264timestamper")?, queue()?],
+                &sinkpad,
+            ),
+            VideoAction::TranscodeH264 {
+                width,
+                height,
+                kbps,
+                deinterlace,
+            } => {
+                let mut tail = Vec::new();
+                if *deinterlace {
+                    tail.push(make("deinterlace")?);
+                }
+                tail.push(make("videoconvert")?);
+                tail.push(make("videoscale")?);
+                tail.push(capsfilter(&format!(
+                    "video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1"
+                ))?);
+                let enc = make("x264enc")?;
+                enc.set_property("bitrate", *kbps);
+                enc.set_property_from_str("speed-preset", "veryfast");
+                enc.set_property("key-int-max", ((fps * 2.0).round() as u32).max(1));
+                tail.push(enc);
+                tail.push(capsfilter("video/x-h264,profile=high")?);
+                tail.push(make("h264parse")?);
+                tail.push(queue()?);
+                link_decoded(pipeline, pad, tail, &sinkpad)
+            }
+        };
+    }
+
+    if kind.starts_with("audio/") {
+        let index = links.audio_seen;
+        links.audio_seen += 1;
+        if index == plan.audio_index
+            && let (Some(action), Some(sink)) = (&plan.audio, asink)
+        {
+            let sinkpad = sink
+                .static_pad("sink")
+                .ok_or_else(|| anyhow!("audio sink has no pad"))?;
+            return match action {
+                AudioAction::Copy => {
+                    link_chain(pipeline, pad, &[make("aacparse")?, queue()?], &sinkpad)
+                }
+                AudioAction::TranscodeAac { channels, kbps } => {
+                    let tail = vec![
+                        make("audioconvert")?,
+                        make("audioresample")?,
+                        capsfilter(&format!("audio/x-raw,channels={channels},rate=48000"))?,
+                        aac_encoder(*kbps)?,
+                        make("aacparse")?,
+                        queue()?,
+                    ];
+                    link_decoded(pipeline, pad, tail, &sinkpad)
+                }
+            };
+        }
+    }
+
+    // Unused stream: discard it so the demuxer never sees NOT_LINKED.
+    let sink = make("fakesink")?;
+    sink.set_property("sync", false);
+    sink.set_property("async", false);
+    let sinkpad = sink.static_pad("sink").unwrap();
+    pipeline.add(&sink)?;
+    sink.sync_state_with_parent()?;
+    pad.link(&sinkpad)?;
+    Ok(())
+}
+
+/// Drop buffers on `pad` until the seek's flush passes, and record the start
+/// time of the first segment that follows.
+fn gate_until_seeked(pad: &gst::Pad, actual_start: Arc<Mutex<Option<f64>>>) {
+    let open = Arc::new(AtomicBool::new(false));
+    pad.add_probe(
+        gst::PadProbeType::BUFFER
+            | gst::PadProbeType::BUFFER_LIST
+            | gst::PadProbeType::EVENT_DOWNSTREAM
+            | gst::PadProbeType::EVENT_FLUSH,
+        move |_, info| {
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(_)) | Some(gst::PadProbeData::BufferList(_)) => {
+                    if !open.load(Ordering::SeqCst) {
+                        return gst::PadProbeReturn::Drop;
+                    }
+                    return gst::PadProbeReturn::Remove;
+                }
+                Some(gst::PadProbeData::Event(ev)) => {
+                    if let gst::EventView::Segment(s) = ev.view() {
+                        // The pre-seek segment starts at 0; the first one past
+                        // it is the seek result.
+                        let start = s
+                            .segment()
+                            .downcast_ref::<gst::ClockTime>()
+                            .and_then(|seg| seg.start())
+                            .filter(|t| !t.is_zero());
+                        if let Some(start) = start {
+                            open.store(true, Ordering::SeqCst);
+                            actual_start
+                                .lock()
+                                .unwrap()
+                                .get_or_insert(start.seconds_f64());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+}
+
+/// Fixed caps of the stream behind `pad`: negotiated caps if any, else the
+/// caps the demuxer announced in the stream collection, else the pad query
+/// (which may be a parser's template and too broad to pick a decoder).
+fn stream_caps(pad: &gst::Pad) -> gst::Caps {
+    pad.current_caps()
+        .or_else(|| pad.stream().and_then(|s| s.caps()))
+        .unwrap_or_else(|| pad.query_caps(None))
+}
+
+fn queue() -> Result<gst::Element> {
+    let q = make("queue")?;
+    // Hold up to 10 s; size/buffer limits off so interleaving can't stall.
+    q.set_property("max-size-time", 10 * gst::ClockTime::SECOND.nseconds());
+    q.set_property("max-size-bytes", 0u32);
+    q.set_property("max-size-buffers", 0u32);
+    Ok(q)
+}
+
+fn capsfilter(caps: &str) -> Result<gst::Element> {
+    let f = make("capsfilter")?;
+    f.set_property("caps", gst::Caps::from_str(caps)?);
+    Ok(f)
+}
+
+fn aac_encoder(kbps: u32) -> Result<gst::Element> {
+    for factory in ["avenc_aac", "fdkaacenc", "voaacenc", "faac"] {
+        if let Ok(enc) = gst::ElementFactory::make(factory).build() {
+            enc.set_property_from_str("bitrate", &(kbps * 1000).to_string());
+            return Ok(enc);
+        }
+    }
+    bail!("no AAC encoder found (need avenc_aac from gst-libav)")
+}
+
+/// Add `elements`, link them in order, and connect `src` → first, last → `sink`.
+fn link_chain(
+    pipeline: &gst::Pipeline,
+    src: &gst::Pad,
+    elements: &[gst::Element],
+    sink: &gst::Pad,
+) -> Result<()> {
+    pipeline.add_many(elements)?;
+    gst::Element::link_many(elements)?;
+    let last = elements.last().unwrap();
+    last.static_pad("src").unwrap().link(sink)?;
+    for e in elements {
+        e.sync_state_with_parent()?;
+    }
+    src.link(&elements[0].static_pad("sink").unwrap())?;
+    Ok(())
+}
+
+/// `src` → queue → decoder → `tail…` → `sink`, with the decoder chosen for
+/// `src`'s caps. A static chain (unlike decodebin) survives the flushing seek
+/// that happens before any data has reached it.
+fn link_decoded(
+    pipeline: &gst::Pipeline,
+    src: &gst::Pad,
+    tail: Vec<gst::Element>,
+    sink: &gst::Pad,
+) -> Result<()> {
+    let caps = stream_caps(src);
+    let mut chain = vec![queue()?, decoder_for(&caps)?];
+    chain.extend(tail);
+    link_chain(pipeline, src, &chain, sink)
+}
+
+/// Highest-ranked installed decoder that accepts `caps`. Hardware decoders
+/// (D3D11/D3D12/NVDEC/QSV) usually rank highest and fall back to system
+/// memory when downstream needs it.
+fn decoder_for(caps: &gst::Caps) -> Result<gst::Element> {
+    let media = if caps
+        .structure(0)
+        .is_some_and(|s| s.name().starts_with("audio/"))
+    {
+        "Audio"
+    } else {
+        "Video"
+    };
+    let mut factories: Vec<gst::ElementFactory> = gst::ElementFactory::factories_with_type(
+        gst::ElementFactoryType::DECODER,
+        gst::Rank::MARGINAL,
+    )
+    .into_iter()
+    .filter(|f| f.klass().contains(media) && f.can_sink_any_caps(caps))
+    .collect();
+    factories.sort_by_key(|f| std::cmp::Reverse(f.rank()));
+    for f in factories {
+        if let Ok(e) = f.create().build() {
+            tracing::debug!("decoder for {caps}: {}", f.name());
+            return Ok(e);
+        }
+    }
+    bail!("no decoder installed for {caps}")
+}
+
+fn spawn_bus_watch(
+    pipeline: &gst::Pipeline,
+    state: Arc<Mutex<SessionState>>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| anyhow!("pipeline has no bus"))?;
+    let weak = pipeline.downgrade();
+    std::thread::Builder::new()
+        .name("gst-bus".into())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(250)) else {
+                    continue;
+                };
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        let text = format!(
+                            "{} ({})",
+                            e.error(),
+                            e.debug().map(|d| d.to_string()).unwrap_or_default()
+                        );
+                        tracing::error!("pipeline error: {text}");
+                        state.lock().unwrap().error = Some(e.error().to_string());
+                        break;
+                    }
+                    gst::MessageView::Warning(w) => {
+                        tracing::warn!("pipeline warning: {}", w.error())
+                    }
+                    gst::MessageView::Eos(_) => {
+                        tracing::info!("conversion finished");
+                        // Shutting the sinks down finalises the playlists
+                        // (#EXT-X-ENDLIST), so the TV sees a complete stream.
+                        if let Some(p) = weak.upgrade() {
+                            let _ = p.set_state(gst::State::Null);
+                        }
+                        state.lock().unwrap().eos = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// Sum of `#EXTINF` durations in a media playlist.
+fn playlist_secs(path: &Path) -> f64 {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter_map(|l| l.strip_prefix("#EXTINF:"))
+                .filter_map(|v| v.split(',').next()?.trim().parse::<f64>().ok())
+                .sum()
+        })
+        .unwrap_or(0.0)
+}
+
+fn estimate_kbps(media: &MediaInfo, plan: &StreamPlan) -> u32 {
+    let video = match &plan.video {
+        Some(VideoAction::Copy(_)) => media.avg_kbps().unwrap_or(20_000),
+        Some(VideoAction::TranscodeH264 { kbps, .. }) => *kbps,
+        None => 0,
+    };
+    let audio = match &plan.audio {
+        Some(AudioAction::TranscodeAac { kbps, .. }) => *kbps,
+        Some(AudioAction::Copy) => 256,
+        None => 0,
+    };
+    (video + audio).max(64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_extinf() {
+        let dir = std::env::temp_dir().join("film-cast-test-pl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.m3u8");
+        std::fs::write(&p, "#EXTM3U\n#EXTINF:4.004,\na.m4s\n#EXTINF:3.5,\nb.m4s\n").unwrap();
+        assert!((playlist_secs(&p) - 7.504).abs() < 1e-9);
+    }
+}

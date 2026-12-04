@@ -1,0 +1,281 @@
+//! film-cast command line.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use film_cast::controller::Controller;
+use film_cast::discovery::{self, Device};
+use film_cast::plan::{self, Prefs};
+use film_cast::{DEFAULT_HTTP_PORT, fmt_time};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+#[derive(Parser)]
+#[command(
+    name = "film-cast",
+    version,
+    about = "Cast local video files to Chromecast / Google TV"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List Cast devices on the network.
+    Devices {
+        /// Seconds to listen for devices.
+        #[arg(long, default_value_t = 4)]
+        timeout: u64,
+    },
+    /// Show what is in a file and how it would be streamed.
+    Probe {
+        file: PathBuf,
+        /// Assume a device without HEVC support.
+        #[arg(long)]
+        no_hevc: bool,
+    },
+    /// Convert a file to HLS without a TV, to check the pipeline. Prints the
+    /// playlists and conversion speed, then cleans up.
+    TestStream {
+        file: PathBuf,
+        /// Start position, seconds or h:mm:ss.
+        #[arg(short, long, default_value = "0")]
+        start: String,
+        /// Seconds to run the conversion.
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+        #[arg(long)]
+        force_transcode: bool,
+        #[arg(long)]
+        no_hevc: bool,
+        /// Keep the output directory instead of deleting it.
+        #[arg(long)]
+        keep: Option<PathBuf>,
+    },
+    /// Cast a file and control playback from the keyboard.
+    Cast {
+        file: PathBuf,
+        /// Device name (or part of it). Defaults to the first device found.
+        #[arg(short, long)]
+        device: Option<String>,
+        /// Start position, seconds or h:mm:ss.
+        #[arg(short, long, default_value = "0")]
+        start: String,
+        /// Audio track number (see `probe`).
+        #[arg(short, long)]
+        audio: Option<usize>,
+        /// Always transcode video to H.264 and audio to AAC.
+        #[arg(long)]
+        force_transcode: bool,
+        /// Never send HEVC to the device.
+        #[arg(long)]
+        no_hevc: bool,
+        /// HTTP port the TV pulls the stream from.
+        #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
+        port: u16,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "film_cast=info".into()),
+        )
+        .with_target(false)
+        .init();
+
+    match Cli::parse().command {
+        Command::Devices { timeout } => {
+            let devices = find_devices(timeout).await?;
+            if devices.is_empty() {
+                println!("No Cast devices found.");
+            }
+            for d in devices {
+                let c = d.caps();
+                println!(
+                    "{:<28} {:<24} {}:{}  HEVC: {}",
+                    d.name,
+                    d.model,
+                    d.addr,
+                    d.port,
+                    if c.hevc { "yes" } else { "no" }
+                );
+            }
+        }
+        Command::Probe { file, no_hevc } => {
+            film_cast::init()?;
+            let media = film_cast::media::probe(&file)?;
+            print!("{media}");
+            let caps = discovery::DeviceCaps {
+                hevc: !no_hevc,
+                hevc_10bit: !no_hevc,
+                max_height: 2160,
+            };
+            println!(
+                "  plan: {}",
+                plan::plan(
+                    &media,
+                    caps,
+                    &Prefs {
+                        no_hevc,
+                        ..Default::default()
+                    }
+                )
+            );
+        }
+        Command::TestStream {
+            file,
+            start,
+            seconds,
+            force_transcode,
+            no_hevc,
+            keep,
+        } => {
+            film_cast::init()?;
+            let start = parse_time(&start)?;
+            let media = film_cast::media::probe(&file)?;
+            print!("{media}");
+            let caps = discovery::DeviceCaps {
+                hevc: !no_hevc,
+                hevc_10bit: !no_hevc,
+                max_height: 2160,
+            };
+            let plan = plan::plan(
+                &media,
+                caps,
+                &Prefs {
+                    force_transcode,
+                    no_hevc,
+                    ..Default::default()
+                },
+            );
+            println!("  plan: {plan}");
+            let keep_files = keep.is_some();
+            let root = keep.unwrap_or_else(|| std::env::temp_dir().join("film-cast-test"));
+            let session = film_cast::hls::Session::start(&media, &plan, &root, start)?;
+            let t0 = std::time::Instant::now();
+            session.wait_ready(8.0, Duration::from_secs(120)).await?;
+            println!(
+                "first 8 s ready after {:.1} s, starts at {:.3} s",
+                t0.elapsed().as_secs_f64(),
+                session.start_time()
+            );
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let produced = session.produced_secs();
+            println!(
+                "converted {produced:.1} s in {:.1} s ({:.0}% of realtime)",
+                t0.elapsed().as_secs_f64(),
+                produced / t0.elapsed().as_secs_f64() * 100.0
+            );
+            for name in ["master.m3u8", "v.m3u8", "a.m3u8"] {
+                if let Ok(text) = std::fs::read_to_string(session.dir.join(name)) {
+                    println!(
+                        "--- {name}\n{}",
+                        text.lines().take(14).collect::<Vec<_>>().join("\n")
+                    );
+                }
+            }
+            println!("output: {}", session.dir.display());
+            if let Some(e) = session.state().error {
+                bail!("pipeline error: {e}");
+            }
+            if keep_files {
+                std::mem::forget(session); // keep files for inspection
+            }
+        }
+        Command::Cast {
+            file,
+            device,
+            start,
+            audio,
+            force_transcode,
+            no_hevc,
+            port,
+        } => {
+            let start = parse_time(&start)?;
+            let devices = find_devices(4).await?;
+            let Some(dev) = discovery::select(&devices, device.as_deref()).cloned() else {
+                bail!("no matching Cast device found (try `film-cast devices`)");
+            };
+            let ctl = Controller::start(port).await?;
+            println!("Casting to {} — HTTP port {}", dev.name, ctl.port());
+            let prefs = Prefs {
+                force_transcode,
+                no_hevc,
+                audio_index: audio,
+                ..Default::default()
+            };
+            ctl.cast(dev, file, start, prefs).await?;
+            run_console(ctl).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn find_devices(timeout: u64) -> Result<Vec<Device>> {
+    eprintln!("Looking for Cast devices…");
+    tokio::task::spawn_blocking(move || discovery::discover(Duration::from_secs(timeout))).await?
+}
+
+fn parse_time(s: &str) -> Result<f64> {
+    let mut secs = 0.0;
+    for part in s.split(':') {
+        secs = secs * 60.0 + part.trim().parse::<f64>()?;
+    }
+    Ok(secs)
+}
+
+async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
+    println!(
+        "Keys: [p] pause/resume  [s <time>] seek  [+N/-N] skip seconds  [v <0-100>] volume  [q] stop"
+    );
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut status = ctl.status();
+    let mut last = String::new();
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else { break };
+                let line = line.trim();
+                let pos = status.borrow().position;
+                let r = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["q"] | ["quit"] => { ctl.stop().await?; break; }
+                    ["p"] => ctl.toggle_pause().await,
+                    ["s", t] => match parse_time(t) { Ok(t) => ctl.seek(t).await, Err(e) => Err(e) },
+                    ["v", v] => match v.parse::<f64>() { Ok(v) => ctl.set_volume(v / 100.0).await, Err(e) => Err(e.into()) },
+                    [skip] if skip.starts_with('+') || skip.starts_with('-') => match skip.parse::<f64>() {
+                        Ok(d) => ctl.seek(pos + d).await,
+                        Err(e) => Err(e.into()),
+                    },
+                    [] => Ok(()),
+                    _ => { println!("?"); Ok(()) }
+                };
+                if let Err(e) = r { println!("error: {e:#}"); }
+            }
+            changed = status.changed() => {
+                if changed.is_err() { break; }
+                let s = status.borrow().clone();
+                let line = format!(
+                    "[{}] {} / {}  converted to {}  {}{}",
+                    if s.player_state.is_empty() { &s.phase } else { &s.player_state },
+                    fmt_time(s.position),
+                    s.duration.map(fmt_time).unwrap_or("?".into()),
+                    fmt_time(s.buffered_until),
+                    s.plan,
+                    if s.message.is_empty() { String::new() } else { format!("  — {}", s.message) },
+                );
+                if line != last {
+                    println!("{line}");
+                    last = line;
+                }
+                if matches!(s.phase.as_str(), "Finished" | "Disconnected") { break; }
+            }
+        }
+    }
+    Ok(())
+}
