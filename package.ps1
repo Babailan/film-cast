@@ -1,10 +1,12 @@
-<#
+﻿<#
 .SYNOPSIS
   Build film-cast and package it with its own copy of GStreamer, so it runs on
   a PC without GStreamer installed.
 
 .DESCRIPTION
-  Produces dist\film-cast\ (and dist\film-cast-win64.zip):
+  Produces dist\film-cast\, dist\film-cast-win64.zip and, when NSIS is
+  installed, the installer dist\film-cast-setup-<version>.exe
+  (installer\film-cast.nsi). The folder holds:
 
     film-cast-gui.exe, film-cast.exe     the programs
     vcruntime140*.dll, msvcp140*.dll     Visual C++ runtime (app-local)
@@ -17,16 +19,18 @@
   bundle carries exactly what they load.
 
   Needs: the GStreamer MSVC x86_64 install (as for building), Visual Studio
-  C++ build tools (dumpbin) and Rust.
+  C++ build tools (dumpbin) and Rust. The installer needs NSIS 3
+  (winget install NSIS.NSIS); without it only the folder and zip are made.
 
 .EXAMPLE
   .\package.ps1
-  .\package.ps1 -SkipBuild -NoZip
+  .\package.ps1 -SkipBuild -NoZip -NoInstaller
 #>
 param(
     [string]$Output = (Join-Path $PSScriptRoot 'dist\film-cast'),
     [switch]$SkipBuild,
-    [switch]$NoZip
+    [switch]$NoZip,
+    [switch]$NoInstaller
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -200,4 +204,25 @@ if (-not $NoZip) {
     if (Test-Path $zip) { Remove-Item $zip }
     Compress-Archive -Path $Output -DestinationPath $zip -CompressionLevel Optimal
     Write-Host ("Zip: {0} ({1:N0} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
+}
+
+if (-not $NoInstaller) {
+    $makensis = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $makensis) {
+        $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $makensis = $cmd.Source }
+    }
+    if (-not $makensis) {
+        Write-Host 'NSIS not found: installer skipped (winget install NSIS.NSIS).'
+    } else {
+        $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+        $setup = Join-Path (Split-Path $Output) "film-cast-setup-$version.exe"
+        & $makensis /V2 "/DVERSION=$version" "/DSOURCE=$Output" "/DOUTFILE=$setup" (Join-Path $root 'installer\film-cast.nsi')
+        if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
+        Write-Host ("Installer: {0} ({1:N0} MB)" -f $setup, ((Get-Item $setup).Length / 1MB))
+    }
 }

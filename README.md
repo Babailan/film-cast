@@ -1,4 +1,4 @@
-﻿# film-cast
+# film-cast
 
 Cast local video files to Chromecast, Google TV, Android TV and TVs with
 Google Cast built in, from Windows (Linux/macOS should work too).
@@ -17,15 +17,28 @@ Google Cast built in, from Windows (Linux/macOS should work too).
 
 How it works is described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Requirements
+## Install
+
+Download **`film-cast-setup-<version>.exe`** from
+[Releases](https://github.com/Babailan/film-cast/releases) and run it. That's all:
+GStreamer, FFmpeg and the Visual C++ runtime are bundled, so nothing else needs to be
+installed. The installer adds film-cast to the Start Menu, optionally to the desktop,
+allows it through Windows Firewall on private networks, and can be removed from
+Settings > Apps.
+
+No admin rights? Download `film-cast-win64.zip` instead, unzip it anywhere and run
+`film-cast-gui.exe`.
+
+You need Windows 10 or 11 (64-bit), and the computer and the TV on the same network.
+
+## Build from source
+
+Only needed if you want to change film-cast. Building needs:
 
 - [Rust](https://rustup.rs) (stable, MSVC toolchain on Windows)
 - [GStreamer](https://gstreamer.freedesktop.org/download/) 1.24 or newer,
   **MSVC x86_64, complete install including development files**.
   `winget install gstreamerproject.gstreamer` works.
-- The computer and the TV on the same network.
-
-## Build
 
 ```powershell
 . .\env.ps1          # finds GStreamer and sets PKG_CONFIG_PATH / PATH
@@ -33,24 +46,35 @@ cargo build --release
 ```
 
 Binaries: `target\release\film-cast.exe` (CLI) and `target\release\film-cast-gui.exe`.
-They find GStreamer on their own (default install folders, `GSTREAMER_1_0_ROOT_MSVC_X86_64`, or `PATH`), so you can double-click them. `film-cast.bat` also starts the app.
+These development builds use the installed GStreamer (default install folders,
+`GSTREAMER_1_0_ROOT_MSVC_X86_64`, or `PATH`). `film-cast.bat` also starts the app.
 
-## Package (runs without GStreamer installed)
+### Package and installer
 
 ```powershell
-.\package.ps1        # builds, then writes dist\film-cast\ and dist\film-cast-win64.zip
+.\package.ps1        # builds, then writes the installer, the zip and dist\film-cast\
 ```
 
+Outputs in `dist\`:
+
+| File | What it is |
+|---|---|
+| `film-cast-setup-<version>.exe` | installer (needs [NSIS](https://nsis.sourceforge.io) 3: `winget install NSIS.NSIS`) |
+| `film-cast-win64.zip` | portable version |
+| `film-cast\` | the packaged folder both are made from |
+
 The package carries its own GStreamer, FFmpeg and Visual C++ runtime DLLs in
-`gstreamer\` (about 83 MB, 32 MB zipped), with only the plugins film-cast uses.
-Unzip it anywhere and run `film-cast-gui.exe`. A bundled copy ignores any
-installed GStreamer. Licences of the bundled parts are in `THIRD-PARTY.txt`
-(x264 is GPL; delete `gstx264.dll` to ship without it).
+`gstreamer\` (about 83 MB; 23 MB installer, 32 MB zip), with only the plugins
+film-cast uses. A bundled copy ignores any installed GStreamer. Licences of the
+bundled parts are in `THIRD-PARTY.txt` (x264 is GPL; delete `gstx264.dll` to ship
+without it). The installer script is `installer\film-cast.nsi`.
 
 To add a plugin, add its name to `$Plugins` in `package.ps1`. Its DLL
 dependencies are found automatically.
-
 ## Use
+
+The desktop app is the Start Menu entry. The command-line tool is `film-cast.exe` in the install folder
+(`C:\Program Files\film-cast`):
 
 ```powershell
 film-cast devices                                  # list Cast devices
@@ -63,11 +87,12 @@ film-cast cast "Movie.mkv" --subs 2                # cast with embedded subtitle
 film-cast-gui                                      # desktop app (drag files in)
 ```
 
-The first time, Windows Firewall asks whether film-cast may accept incoming
-connections. Allow it on **private networks**; the TV fetches the stream from
+The installer already allows film-cast through Windows Firewall. With the zip or a
+source build, Windows asks the first time whether film-cast may accept incoming
+connections: allow it on **private networks**; the TV fetches the stream from
 port 42080.
 
-Subtitles: embedded text tracks appear in the desktop appâ€™s **Tracks** panel and in
+Subtitles: embedded text tracks appear in the desktop app’s **Tracks** panel and in
 `film-cast subs`. A sidecar `Movie.srt` (or `Movie.en.srt`, `Movie.vtt`) next to
 `Movie.mkv` is picked up automatically. Subtitles are streamed in 6-second chunks
 alongside the video, so casting starts right away (nothing is read in advance) and
@@ -77,11 +102,11 @@ switching tracks is instant, from film-cast or from the TV's own menu.
 
 | Source | Sent to the TV |
 |---|---|
-| H.264 8-bit, â‰¤ device resolution | copied |
+| H.264 8-bit, ≤ device resolution | copied |
 | HEVC 8/10-bit (device with HEVC) | copied |
 | HEVC on an older Chromecast, VP9, AV1, MPEG-2, VC-1, 10-bit H.264, interlaced, > 60 fps | H.264 at the source resolution (GPU or x264) |
 | AAC | copied |
-| AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus, â€¦ | AAC stereo |
+| AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus, … | AAC stereo |
 
 If the TV rejects a copied HEVC stream, film-cast automatically retries with H.264.
 

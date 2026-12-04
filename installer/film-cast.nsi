@@ -1,0 +1,149 @@
+; film-cast Windows installer (NSIS 3).
+;
+; Built by package.ps1, which passes:
+;   /DVERSION=x.y.z      version from Cargo.toml
+;   /DSOURCE=<dir>       the packaged folder (dist\film-cast)
+;   /DOUTFILE=<file>     installer path
+;
+; Installs the self-contained package (programs + bundled GStreamer) to
+; Program Files, adds Start Menu / desktop shortcuts, a Windows Firewall rule
+; for private networks (the TV fetches the stream from this PC), and an entry
+; in Settings > Apps for uninstalling.
+
+Unicode true
+SetCompressor /SOLID lzma
+
+!ifndef VERSION
+  !error "Pass /DVERSION=x.y.z"
+!endif
+!ifndef SOURCE
+  !error "Pass /DSOURCE=<packaged folder>"
+!endif
+!ifndef OUTFILE
+  !define OUTFILE "film-cast-setup-${VERSION}.exe"
+!endif
+
+!define APP "film-cast"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
+!define FW_RULE "film-cast"
+
+!include "MUI2.nsh"
+!include "x64.nsh"
+!include "FileFunc.nsh"
+
+Name "${APP}"
+OutFile "${OUTFILE}"
+InstallDir "$PROGRAMFILES64\${APP}"
+InstallDirRegKey HKLM "${UNINST_KEY}" "InstallLocation"
+RequestExecutionLevel admin
+BrandingText "${APP} ${VERSION}"
+
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${APP}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileDescription" "${APP} installer"
+VIAddVersionKey "LegalCopyright" "MIT licence"
+
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\film-cast-gui.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Start film-cast"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${SOURCE}\LICENSE"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "film-cast needs 64-bit Windows."
+    Abort
+  ${EndIf}
+  SetRegView 64
+FunctionEnd
+
+Function un.onInit
+  SetRegView 64
+FunctionEnd
+
+Section "film-cast (required)" SecMain
+  SectionIn RO
+  SetShellVarContext all
+
+  ; Upgrade: drop the old files first so removed plugins/DLLs don't linger.
+  RMDir /r "$INSTDIR\gstreamer"
+
+  SetOutPath "$INSTDIR"
+  File /r "${SOURCE}\*.*"
+
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\${APP}"
+  CreateShortcut "$SMPROGRAMS\${APP}\film-cast.lnk" "$INSTDIR\film-cast-gui.exe" "" "$INSTDIR\film-cast-gui.exe" 0
+  CreateShortcut "$SMPROGRAMS\${APP}\Uninstall film-cast.lnk" "$INSTDIR\uninstall.exe"
+
+  ; Apps & features entry.
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP}"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "film-cast"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\film-cast-gui.exe"
+  WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKLM "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegStr HKLM "${UNINST_KEY}" "URLInfoAbout" "https://github.com/Babailan/film-cast"
+  WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
+  WriteRegDWORD HKLM "${UNINST_KEY}" "EstimatedSize" "$0"
+SectionEnd
+
+Section "Allow through Windows Firewall (private networks)" SecFirewall
+  ; The TV connects to this PC to fetch the stream; without a rule Windows
+  ; asks on first use. Private profile only: not on public Wi-Fi.
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="${FW_RULE}"'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private enable=yes program="$INSTDIR\film-cast-gui.exe"'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private enable=yes program="$INSTDIR\film-cast.exe"'
+SectionEnd
+
+Section "Desktop shortcut" SecDesktop
+  SetShellVarContext all
+  CreateShortcut "$DESKTOP\film-cast.lnk" "$INSTDIR\film-cast-gui.exe" "" "$INSTDIR\film-cast-gui.exe" 0
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The film-cast app, command-line tool and its bundled GStreamer."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Let TVs on your home network fetch the stream from this PC (private networks only)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Put a film-cast shortcut on the desktop."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Section "Uninstall"
+  SetShellVarContext all
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="${FW_RULE}"'
+
+  Delete "$DESKTOP\film-cast.lnk"
+  RMDir /r "$SMPROGRAMS\${APP}"
+
+  RMDir /r "$INSTDIR\gstreamer"
+  Delete "$INSTDIR\film-cast-gui.exe"
+  Delete "$INSTDIR\film-cast.exe"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\README.md"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY.txt"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+
+  ; GStreamer plugin cache of the user running the uninstaller.
+  SetShellVarContext current
+  RMDir /r "$LOCALAPPDATA\film-cast"
+
+  DeleteRegKey HKLM "${UNINST_KEY}"
+SectionEnd
