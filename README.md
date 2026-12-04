@@ -69,8 +69,9 @@ port 42080.
 
 Subtitles: embedded text tracks appear in the desktop appâ€™s **Tracks** panel and in
 `film-cast subs`. A sidecar `Movie.srt` (or `Movie.en.srt`, `Movie.vtt`) next to
-`Movie.mkv` is picked up automatically. Picking an embedded track reads the file once
-(about disk speed); after that, switching is instant.
+`Movie.mkv` is picked up automatically. Subtitles are streamed in 6-second chunks
+alongside the video, so casting starts right away (nothing is read in advance) and
+switching tracks is instant, from film-cast or from the TV's own menu.
 
 ### What gets converted
 

@@ -201,7 +201,8 @@ async fn run() -> Result<()> {
             println!("  plan: {plan}");
             let keep_files = keep.is_some();
             let root = keep.unwrap_or_else(|| std::env::temp_dir().join("film-cast-test"));
-            let session = film_cast::hls::Session::start(&media, &plan, &root, start)?;
+            let tracks = film_cast::controller::text_tracks(&media);
+            let session = film_cast::hls::Session::start(&media, &plan, &root, start, tracks)?;
             let t0 = std::time::Instant::now();
             session.wait_ready(8.0, Duration::from_secs(120)).await?;
             println!(
@@ -216,8 +217,12 @@ async fn run() -> Result<()> {
                 t0.elapsed().as_secs_f64(),
                 produced / t0.elapsed().as_secs_f64() * 100.0
             );
-            for name in ["master.m3u8", "v.m3u8", "a.m3u8"] {
-                if let Ok(text) = std::fs::read_to_string(session.dir.join(name)) {
+            let mut names = vec!["master.m3u8".to_string(), "v.m3u8".into(), "a.m3u8".into()];
+            for k in 0..session.text.tracks.len() {
+                names.push(film_cast::textstream::playlist_name(k));
+            }
+            for name in &names {
+                if let Ok(text) = std::fs::read_to_string(session.dir.join(name.as_str())) {
                     println!(
                         "--- {name}\n{}",
                         text.lines().take(14).collect::<Vec<_>>().join("\n")

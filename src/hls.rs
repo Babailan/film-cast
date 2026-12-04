@@ -8,6 +8,7 @@
 //!                     ├─ audio #n: copy  → aacparse → queue ─────────────────────┐
 //!                     │            xcode → queue → decodebin → audioconvert →     │→ hlscmafsink (a.m3u8)
 //!                     │                    audioresample → AAC encoder → ...     ┘
+//!                     ├─ subtitle #n → (cues collected for s{k}.m3u8) → fakesink
 //!                     └─ everything else → fakesink
 //! ```
 
@@ -22,15 +23,13 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_pbutils as pbutils;
 
-use crate::media::{MediaInfo, VideoCodec};
+use crate::media::{MediaInfo, VideoCodec, is_subtitle_caps};
 use crate::plan::{AudioAction, StreamPlan, VideoAction};
+use crate::subtitles::TextKind;
+use crate::textstream::{self, TextStreams, TextTrack};
 
 pub const TARGET_SEGMENT_SECS: u32 = 4;
 pub const MASTER: &str = "master.m3u8";
-/// File name of text track `track_id` inside a session directory.
-pub fn subtitle_file(track_id: i64) -> String {
-    format!("subs{track_id}.vtt")
-}
 const VIDEO_PL: &str = "v.m3u8";
 const AUDIO_PL: &str = "a.m3u8";
 
@@ -51,6 +50,8 @@ pub struct Session {
     pipeline: gst::Pipeline,
     vsink: Option<gst::Element>,
     asink: Option<gst::Element>,
+    /// Subtitle renditions, chunked while converting.
+    pub text: Arc<TextStreams>,
     state: Arc<Mutex<SessionState>>,
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
@@ -62,6 +63,7 @@ pub struct Session {
 struct LinkState {
     video_done: bool,
     audio_seen: usize,
+    subs_seen: usize,
 }
 
 impl Session {
@@ -70,6 +72,7 @@ impl Session {
         plan: &StreamPlan,
         root: &Path,
         offset: f64,
+        texts: Vec<TextTrack>,
     ) -> Result<Arc<Session>> {
         let id = format!(
             "{:x}",
@@ -107,11 +110,15 @@ impl Session {
         let links = Arc::new(Mutex::new(LinkState::default()));
         let seeking = offset > 0.5;
         let actual_start = Arc::new(Mutex::new(if seeking { None } else { Some(0.0) }));
+        let text = TextStreams::new(texts);
         {
             let weak = pipeline.downgrade();
             let plan = plan.clone();
             let (vsink, asink) = (vsink.clone(), asink.clone());
             let actual_start = actual_start.clone();
+            let text = text.clone();
+            let ids: Vec<Option<String>> =
+                media.subtitles.iter().map(|s| s.stream_id.clone()).collect();
             parse.connect_pad_added(move |_, pad| {
                 let Some(pipeline) = weak.upgrade() else {
                     return;
@@ -120,6 +127,9 @@ impl Session {
                     gate_until_seeked(pad, actual_start.clone());
                 }
                 let mut links = links.lock().unwrap();
+                // Probes run after the seek gate, so they only see kept data.
+                track_progress(pad, &text);
+                collect_subtitles(pad, &text, &ids, &mut links);
                 if let Err(e) = on_pad(
                     &pipeline,
                     pad,
@@ -172,6 +182,21 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         spawn_bus_watch(&pipeline, state.clone(), stop.clone())?;
 
+        text.init(&dir)?;
+        {
+            let (start, state, pl_dir) = (actual_start.clone(), state.clone(), dir.clone());
+            let main_pl = if vsink.is_some() { VIDEO_PL } else { AUDIO_PL };
+            text.spawn_writer(
+                dir.clone(),
+                move || *start.lock().unwrap(),
+                move || {
+                    let st = state.lock().unwrap();
+                    (st.eos || st.error.is_some()).then(|| playlist_secs(&pl_dir.join(main_pl)))
+                },
+                stop.clone(),
+            )?;
+        }
+
         let est_kbps = estimate_kbps(media, plan);
         let session = Arc::new(Session {
             id,
@@ -182,6 +207,7 @@ impl Session {
             pipeline,
             vsink,
             asink,
+            text,
             state,
             stop,
             paused: AtomicBool::new(false),
@@ -243,7 +269,9 @@ impl Session {
             if let Some(e) = st.error {
                 bail!("conversion failed: {e}");
             }
-            if self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0) {
+            let media_ready =
+                self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0);
+            if media_ready && self.text.ready() {
                 return self.write_master();
             }
             if Instant::now() > deadline {
@@ -289,6 +317,27 @@ impl Session {
         }
         if self.asink.is_some() {
             codecs.push(codec(&acaps, "mp4a.40.2"));
+        }
+        // Subtitle renditions; shown only when the sender selects one.
+        let mut names = std::collections::HashSet::new();
+        for (k, t) in self.text.tracks.iter().enumerate() {
+            let mut name = t.name.replace('"', "'");
+            if !names.insert(name.clone()) {
+                name = format!("{name} ({})", k + 1);
+                names.insert(name.clone());
+            }
+            let lang = t
+                .language
+                .as_deref()
+                .map(|l| format!(",LANGUAGE=\"{l}\""))
+                .unwrap_or_default();
+            m.push_str(&format!(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\"{lang},DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI=\"{}\"\n",
+                textstream::playlist_name(k)
+            ));
+        }
+        if !self.text.tracks.is_empty() {
+            extra.push_str(",SUBTITLES=\"subs\"");
         }
 
         match (self.vsink.is_some(), self.asink.is_some()) {
@@ -454,6 +503,70 @@ fn on_pad(
     sink.sync_state_with_parent()?;
     pad.link(&sinkpad)?;
     Ok(())
+}
+
+/// Record how far into the file the demuxer has delivered data, so subtitle
+/// chunks are written once nothing more can arrive for them.
+fn track_progress(pad: &gst::Pad, text: &Arc<TextStreams>) {
+    if text.tracks.is_empty() {
+        return;
+    }
+    let text = text.clone();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+            && let Some(pts) = buf.pts()
+        {
+            text.advance(pts.nseconds());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// If `pad` is an embedded subtitle stream that is being streamed, copy its
+/// samples (as WebVTT text) into the matching text track. The pad itself is
+/// still linked to a fakesink by `on_pad`.
+fn collect_subtitles(
+    pad: &gst::Pad,
+    text: &Arc<TextStreams>,
+    ids: &[Option<String>],
+    links: &mut LinkState,
+) {
+    let caps = stream_caps(pad);
+    let st = caps.structure(0);
+    let name = st.map(|s| s.name().to_string()).unwrap_or_default();
+    if !is_subtitle_caps(&name) {
+        return;
+    }
+    // Which embedded subtitle is this? Match by stream id, else by order.
+    let id = pad.stream().and_then(|s| s.stream_id()).map(|s| s.to_string());
+    let index = id
+        .and_then(|id| ids.iter().position(|i| i.as_deref() == Some(&id)))
+        .unwrap_or(links.subs_seen);
+    links.subs_seen += 1;
+    let Some(track) = text.track_for_embedded(index) else {
+        return;
+    };
+    let kind = TextKind::from_caps(&name, st);
+    let text = text.clone();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+            && let Ok(map) = buf.map_readable()
+        {
+            let raw = String::from_utf8_lossy(map.as_slice());
+            let vtt = kind.to_vtt(raw.trim_end_matches('\0'));
+            if !vtt.trim().is_empty() {
+                text.push(
+                    track,
+                    (
+                        buf.pts().map(|t| t.seconds_f64()),
+                        buf.duration().map(|t| t.seconds_f64()),
+                        vtt,
+                    ),
+                );
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Drop buffers on `pad` until the seek's flush passes, and record the start
@@ -693,7 +806,7 @@ fn spawn_bus_watch(
 }
 
 /// Sum of `#EXTINF` durations in a media playlist.
-fn playlist_secs(path: &Path) -> f64 {
+pub(crate) fn playlist_secs(path: &Path) -> f64 {
     std::fs::read_to_string(path)
         .map(|text| {
             text.lines()

@@ -1,11 +1,10 @@
 //! Ties discovery, conversion, the HTTP server and the Cast client together.
 //! Both the CLI and the GUI drive playback through a `Controller`.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -19,13 +18,16 @@ use crate::hls::{self, Session};
 use crate::media::{MediaInfo, VideoCodec};
 use crate::plan::{self, Prefs, StreamPlan, VideoAction};
 use crate::server::{self, SessionDirs};
-use crate::subtitles::{self, Cue, SubTrack, SubtitleChoice};
+use crate::subtitles::{self, SubtitleChoice};
+use crate::textstream::{self, TextSource, TextTrack};
 
 /// Keep conversion between these many seconds ahead of the player.
 const AHEAD_PAUSE: f64 = 90.0;
 const AHEAD_RESUME: f64 = 45.0;
 /// Seconds that must be segmented before the TV is told to play.
 const READY_SECS: f64 = 12.0;
+/// How long to wait for the device to list the subtitle renditions after LOAD.
+const TRACKS_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Default)]
 pub struct AppStatus {
@@ -51,30 +53,107 @@ pub struct AppStatus {
     pub busy: bool,
 }
 
-/// Where a text track loaded on the TV came from.
-type TrackSource = SubtitleChoice;
+/// Every text track of `media` that can be streamed (sidecar file first).
+pub fn text_tracks(media: &MediaInfo) -> Vec<TextTrack> {
+    prepare_subs(media, SubtitleChoice::Off)
+        .map(|s| s.tracks)
+        .unwrap_or_default()
+}
 
-/// Text tracks sent with LOAD. Cast track id = index + 1.
+/// Text tracks streamed as HLS subtitle renditions (`s{k}.m3u8`): the
+/// subtitle file next to the video, if any, then every embedded text track.
 #[derive(Clone, Default)]
 struct Subs {
-    tracks: Vec<SubTrack>,
-    sources: Vec<TrackSource>,
+    tracks: Vec<TextTrack>,
+    sources: Vec<SubtitleChoice>,
     active: Option<usize>,
+    /// Track id the device gave each rendition (new ids on every LOAD).
+    device_ids: Vec<Option<i64>>,
 }
 
 impl Subs {
     fn active_ids(&self) -> Vec<i64> {
-        self.active.map(|i| vec![i as i64 + 1]).unwrap_or_default()
+        self.active
+            .and_then(|k| self.device_ids.get(k).copied().flatten())
+            .map(|id| vec![id])
+            .unwrap_or_default()
     }
+
     fn choice(&self) -> SubtitleChoice {
         self.active
-            .map(|i| self.sources[i])
+            .map(|k| self.sources[k])
             .unwrap_or(SubtitleChoice::Off)
+    }
+
+    /// Track index for `choice`: `Ok(None)` = subtitles off.
+    fn resolve(&self, choice: SubtitleChoice) -> Result<Option<usize>> {
+        Ok(match choice {
+            SubtitleChoice::Off => None,
+            SubtitleChoice::Auto => self
+                .sources
+                .iter()
+                .position(|s| *s == SubtitleChoice::External),
+            wanted => Some(
+                self.sources
+                    .iter()
+                    .position(|s| *s == wanted)
+                    .with_context(|| match wanted {
+                        SubtitleChoice::External => {
+                            "no .srt/.vtt subtitle file next to the video".to_string()
+                        }
+                        _ => "that subtitle track cannot be shown".to_string(),
+                    })?,
+            ),
+        })
     }
 }
 
-/// Embedded text tracks of one file, per entry of `MediaInfo::subtitles`.
-type Extracted = Arc<Vec<Option<Arc<Vec<Cue>>>>>;
+/// All text tracks of `media` (sidecar file first) and the one to show.
+/// Nothing is read from the video file here: embedded tracks are filled in
+/// while the stream is converted.
+fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
+    let mut subs = Subs::default();
+    if let Some(p) = subtitles::find_sidecar(&media.path) {
+        match subtitles::load(&p) {
+            Ok(cues) if !cues.is_empty() => {
+                tracing::info!("subtitle file: {}", p.display());
+                subs.tracks.push(TextTrack {
+                    name: "Subtitles (file)".into(),
+                    language: None,
+                    source: TextSource::File(Arc::new(cues)),
+                });
+                subs.sources.push(SubtitleChoice::External);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("could not read {}: {e}", p.display()),
+        }
+    }
+    for (i, s) in media.subtitles.iter().enumerate() {
+        if !s.text {
+            continue;
+        }
+        subs.tracks.push(TextTrack {
+            name: s
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| {
+                    s.language
+                        .as_deref()
+                        .map(subtitles::language_name)
+                        .unwrap_or_else(|| format!("Track {}", i + 1))
+                }),
+            language: s.language.clone(),
+            source: TextSource::Embedded(i),
+        });
+        subs.sources.push(SubtitleChoice::Embedded(i));
+    }
+    if let SubtitleChoice::Embedded(i) = choice {
+        subtitles::ensure_text(media, i)?;
+    }
+    subs.active = subs.resolve(choice)?;
+    Ok(subs)
+}
 
 struct Playback {
     device: Device,
@@ -95,8 +174,6 @@ pub struct Controller {
     dirs: SessionDirs,
     status: watch::Sender<AppStatus>,
     current: Mutex<Option<Playback>>,
-    extracted: Mutex<HashMap<PathBuf, Extracted>>,
-    cancel_extract: Arc<AtomicBool>,
 }
 
 impl Controller {
@@ -124,8 +201,6 @@ impl Controller {
             dirs,
             status,
             current: Mutex::new(None),
-            extracted: Mutex::default(),
-            cancel_extract: Arc::default(),
         }))
     }
 
@@ -173,15 +248,12 @@ impl Controller {
             s.device = Some(device.name.clone());
             s.message = "Reading file…".into();
         });
-        // A new cast supersedes any subtitle read still running for the old one.
-        self.cancel_extract.store(true, Ordering::SeqCst);
         let media = tokio::task::spawn_blocking(move || crate::media::probe(&file)).await??;
         let plan = plan::plan(&media, device.caps(), &prefs);
         tracing::info!("{media}plan: {plan}");
 
         let mut current = self.current.lock().await;
-        self.cancel_extract.store(false, Ordering::SeqCst);
-        let subs = self.prepare_subs(&media, prefs.subtitle).await?;
+        let mut subs = prepare_subs(&media, prefs.subtitle)?;
 
         let client = match current.take() {
             Some(pb) if pb.device.id == device.id && pb.client.is_connected() => {
@@ -201,9 +273,10 @@ impl Controller {
         };
 
         let local_ip = crate::net::local_ip_towards(device.addr)?;
-        let (session, plan) = self
+        let (session, plan, ids) = self
             .start_and_load(&client, local_ip, &media, plan, start, &subs, &prefs)
             .await?;
+        subs.device_ids = ids;
 
         let timebase = Arc::new(AtomicU8::new(0));
         let monitor = self.spawn_monitor(
@@ -238,121 +311,9 @@ impl Controller {
         Ok(())
     }
 
-    /// Build the set of text tracks to send with LOAD and pick the active one.
-    /// Embedded tracks are read only when one of them is wanted (or they were
-    /// read before), because that means one pass over the whole file.
-    async fn prepare_subs(&self, media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
-        let mut subs = Subs::default();
-        if let Some(p) = subtitles::find_sidecar(&media.path) {
-            match subtitles::load(&p) {
-                Ok(cues) if !cues.is_empty() => {
-                    tracing::info!("subtitle file: {}", p.display());
-                    subs.tracks.push(SubTrack {
-                        name: "Subtitles (file)".into(),
-                        language: None,
-                        cues: Arc::new(cues),
-                    });
-                    subs.sources.push(SubtitleChoice::External);
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("could not read {}: {e}", p.display()),
-            }
-        }
-
-        if let SubtitleChoice::Embedded(i) = choice {
-            subtitles::ensure_text(media, i)?;
-        }
-        let extracted = match choice {
-            SubtitleChoice::Embedded(_) => Some(self.extract(media).await?),
-            _ => self.extracted.lock().await.get(&media.path).cloned(),
-        };
-        if let Some(extracted) = extracted {
-            for (i, cues) in extracted.iter().enumerate() {
-                let Some(cues) = cues else { continue };
-                if cues.is_empty() {
-                    tracing::info!("embedded subtitle #{i} has no cues");
-                    continue;
-                }
-                let s = &media.subtitles[i];
-                subs.tracks.push(SubTrack {
-                    name: s
-                        .title
-                        .clone()
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            s.language
-                                .as_deref()
-                                .map(subtitles::language_name)
-                                .unwrap_or_else(|| format!("Track {}", i + 1))
-                        }),
-                    language: s.language.clone(),
-                    cues: cues.clone(),
-                });
-                subs.sources.push(SubtitleChoice::Embedded(i));
-            }
-        }
-
-        subs.active = match choice {
-            SubtitleChoice::Off => None,
-            SubtitleChoice::Auto => subs
-                .sources
-                .iter()
-                .position(|s| *s == SubtitleChoice::External),
-            wanted => Some(
-                subs.sources
-                    .iter()
-                    .position(|s| *s == wanted)
-                    .with_context(|| match wanted {
-                        SubtitleChoice::External => {
-                            "no .srt/.vtt subtitle file next to the video".to_string()
-                        }
-                        _ => "that subtitle track is empty".to_string(),
-                    })?,
-            ),
-        };
-        Ok(subs)
-    }
-
-    /// Read all embedded text subtitles of `media` (cached per file).
-    async fn extract(&self, media: &MediaInfo) -> Result<Extracted> {
-        if let Some(e) = self.extracted.lock().await.get(&media.path) {
-            return Ok(e.clone());
-        }
-        let progress = Arc::new(AtomicU64::new(0));
-        let job = {
-            let (media, progress, cancel) =
-                (media.clone(), progress.clone(), self.cancel_extract.clone());
-            tokio::task::spawn_blocking(move || {
-                subtitles::extract_embedded(&media, &cancel, &progress)
-            })
-        };
-        tokio::pin!(job);
-        let duration = media.duration.unwrap_or(0.0);
-        let t0 = std::time::Instant::now();
-        let result = loop {
-            tokio::select! {
-                r = &mut job => break r??,
-                _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                    let done = progress.load(Ordering::Relaxed) as f64 / 1e9;
-                    let pct = if duration > 0.0 { (done / duration * 100.0).min(99.0) } else { 0.0 };
-                    self.set(|s| s.message = format!("Reading embedded subtitles… {pct:.0}%"));
-                }
-            }
-        };
-        tracing::info!(
-            "read embedded subtitles in {:.1}s",
-            t0.elapsed().as_secs_f64()
-        );
-        let extracted: Extracted = Arc::new(result.into_iter().map(|c| c.map(Arc::new)).collect());
-        self.extracted
-            .lock()
-            .await
-            .insert(media.path.clone(), extracted.clone());
-        Ok(extracted)
-    }
-
     /// Start conversion at `offset`, wait for the first segments and LOAD.
     /// If the device rejects copied HEVC, fall back to an H.264 transcode.
+    /// Returns the device's track id for each subtitle rendition.
     #[allow(clippy::too_many_arguments)]
     async fn start_and_load(
         &self,
@@ -363,12 +324,12 @@ impl Controller {
         offset: f64,
         subs: &Subs,
         prefs: &Prefs,
-    ) -> Result<(Arc<Session>, StreamPlan)> {
+    ) -> Result<(Arc<Session>, StreamPlan, Vec<Option<i64>>)> {
         match self
             .try_load(client, local_ip, media, &plan, offset, subs)
             .await
         {
-            Ok(s) => Ok((s, plan)),
+            Ok((s, ids)) => Ok((s, plan, ids)),
             Err(e) if matches!(plan.video, Some(VideoAction::Copy(VideoCodec::Hevc))) => {
                 tracing::warn!("device rejected HEVC ({e:#}); retrying with H.264");
                 let caps = crate::discovery::DeviceCaps {
@@ -377,10 +338,10 @@ impl Controller {
                     max_height: 2160,
                 };
                 let plan = plan::plan(media, caps, prefs);
-                let s = self
+                let (s, ids) = self
                     .try_load(client, local_ip, media, &plan, offset, subs)
                     .await?;
-                Ok((s, plan))
+                Ok((s, plan, ids))
             }
             Err(e) => Err(e),
         }
@@ -394,7 +355,7 @@ impl Controller {
         plan: &StreamPlan,
         offset: f64,
         subs: &Subs,
-    ) -> Result<Arc<Session>> {
+    ) -> Result<(Arc<Session>, Vec<Option<i64>>)> {
         self.set(|s| {
             s.message = if plan.reasons.is_empty() {
                 "Preparing stream…".into()
@@ -404,33 +365,41 @@ impl Controller {
         });
         let session = {
             let (media, plan, root) = (media.clone(), plan.clone(), self.root.clone());
-            tokio::task::spawn_blocking(move || Session::start(&media, &plan, &root, offset))
-                .await??
+            let tracks = subs.tracks.clone();
+            tokio::task::spawn_blocking(move || {
+                Session::start(&media, &plan, &root, offset, tracks)
+            })
+            .await??
         };
         self.dirs
             .write()
             .unwrap()
             .insert(session.id.clone(), session.dir.clone());
 
-        let result: Result<()> = async {
+        let result: Result<Vec<Option<i64>>> = async {
             session
                 .wait_ready(READY_SECS, Duration::from_secs(180))
                 .await?;
-            for (i, t) in subs.tracks.iter().enumerate() {
-                let vtt = subtitles::to_webvtt(&t.cues, session.start_time());
-                std::fs::write(session.dir.join(hls::subtitle_file(i as i64 + 1)), vtt)?;
-            }
             let base = format!("http://{}/s/{}", fmt_host(local_ip, self.port), session.id);
-            let media_json = media_payload(&base, media, offset, &subs.tracks);
+            let media_json = media_payload(&base, media, offset, !subs.tracks.is_empty());
             tracing::info!("LOAD {base}/{}", hls::MASTER);
             self.set(|s| s.message = "Starting playback on the TV…".into());
-            client.load(media_json, 0.0, &subs.active_ids()).await?;
-            Ok(())
+            client.load(media_json, 0.0, &[]).await?;
+            let ids = device_track_ids(client, subs.tracks.len()).await;
+            let mut wanted = subs.clone();
+            wanted.device_ids = ids.clone();
+            let active = wanted.active_ids();
+            if !active.is_empty() {
+                client.set_active_tracks(&active).await?;
+            } else if subs.active.is_some() {
+                tracing::warn!("the TV did not list the subtitle tracks; subtitles stay off");
+            }
+            Ok(ids)
         }
         .await;
 
         match result {
-            Ok(()) => Ok(session),
+            Ok(ids) => Ok((session, ids)),
             Err(e) => {
                 self.dirs.write().unwrap().remove(&session.id);
                 Err(e)
@@ -534,51 +503,34 @@ impl Controller {
         pb.client.set_volume(level).await
     }
 
-    /// Switch subtitles during playback. Tracks already on the TV switch
-    /// instantly; an embedded track that has not been read yet is read and
-    /// playback restarts at the current position.
+    /// Switch subtitles during playback. Every text track is already part
+    /// of the stream, so this only tells the TV which one to show.
     pub async fn set_subtitle(self: &Arc<Self>, choice: SubtitleChoice) -> Result<()> {
         let mut cur = self.current.lock().await;
         let Some(pb) = cur.as_mut() else {
             bail!("nothing is playing")
         };
-        let loaded = match choice {
-            SubtitleChoice::Off => Some(None),
-            SubtitleChoice::Auto => Some(
-                pb.subs
-                    .sources
-                    .iter()
-                    .position(|s| *s == SubtitleChoice::External),
-            ),
-            c => pb.subs.sources.iter().position(|s| *s == c).map(Some),
-        };
-        if let Some(active) = loaded {
-            let ids: Vec<i64> = active.map(|i| vec![i as i64 + 1]).unwrap_or_default();
-            pb.client.set_active_tracks(&ids).await?;
-            pb.subs.active = active;
-            pb.prefs.subtitle = choice;
-            let shown = pb.subs.choice();
-            self.set(|s| s.subtitle = shown);
-            return Ok(());
+        if let SubtitleChoice::Embedded(i) = choice {
+            subtitles::ensure_text(&pb.media, i)?;
         }
-
-        self.set(|s| s.busy = true);
-        self.cancel_extract.store(false, Ordering::SeqCst);
-        let subs = match self.prepare_subs(&pb.media, choice).await {
-            Ok(s) => s,
-            Err(e) => {
-                self.set(|s| {
-                    s.busy = false;
-                    s.message.clear();
-                });
-                return Err(e);
+        let active = pb.subs.resolve(choice)?;
+        let ids = match active {
+            None => Vec::new(),
+            Some(k) => {
+                if pb.subs.device_ids.get(k).copied().flatten().is_none() {
+                    // The TV may list renditions only once it has parsed them.
+                    pb.subs.device_ids = device_track_ids(&pb.client, pb.subs.tracks.len()).await;
+                }
+                let id = pb.subs.device_ids.get(k).copied().flatten();
+                vec![id.context("the TV did not list that subtitle track")?]
             }
         };
-        let position = self.status.borrow().position;
-        pb.subs = subs;
+        pb.client.set_active_tracks(&ids).await?;
+        pb.subs.active = active;
         pb.prefs.subtitle = choice;
-        let plan = pb.plan.clone();
-        self.restart(pb, position, plan).await
+        let shown = pb.subs.choice();
+        self.set(|s| s.subtitle = shown);
+        Ok(())
     }
 
     /// Switch to audio track `index` (restarts conversion at the current position).
@@ -652,7 +604,7 @@ impl Controller {
             )
             .await;
         self.set(|s| s.busy = false);
-        let (session, plan) = result?;
+        let (session, plan, ids) = result?;
         self.end_playback(pb);
         let timebase = Arc::new(AtomicU8::new(0));
         let monitor = self.spawn_monitor(
@@ -663,6 +615,7 @@ impl Controller {
         );
         pb.session = session;
         pb.plan = plan;
+        pb.subs.device_ids = ids;
         pb.timebase = timebase;
         pb.monitor = monitor;
         let (subtitle, audio_index, plan_text) =
@@ -678,7 +631,6 @@ impl Controller {
     }
 
     pub async fn stop(&self) -> Result<()> {
-        self.cancel_extract.store(true, Ordering::SeqCst);
         let pb = self.current.lock().await.take();
         if let Some(pb) = pb {
             self.end_playback(&pb);
@@ -695,6 +647,40 @@ impl Controller {
     }
 }
 
+/// Device track id of each of our `count` subtitle renditions, waiting
+/// briefly for the device to list them. Matched by rendition playlist URL,
+/// else by the order of the device's text tracks.
+async fn device_track_ids(client: &CastClient, count: usize) -> Vec<Option<i64>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let deadline = tokio::time::Instant::now() + TRACKS_TIMEOUT;
+    loop {
+        let text: Vec<_> = client
+            .status()
+            .borrow()
+            .tracks
+            .iter()
+            .filter(|t| t.kind == "TEXT")
+            .cloned()
+            .collect();
+        if text.len() >= count || tokio::time::Instant::now() > deadline {
+            tracing::debug!("device text tracks: {text:?}");
+            return (0..count)
+                .map(|k| {
+                    let pl = textstream::playlist_name(k);
+                    text.iter()
+                        .find(|t| t.content_id.as_deref().is_some_and(|c| c.ends_with(&pl)))
+                        .or_else(|| text.get(k))
+                        .map(|t| t.id)
+                })
+                .collect();
+        }
+        let _ = client.get_media_status().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 fn fmt_host(ip: IpAddr, port: u16) -> String {
     match ip {
         IpAddr::V4(v4) => format!("{v4}:{port}"),
@@ -702,7 +688,7 @@ fn fmt_host(ip: IpAddr, port: u16) -> String {
     }
 }
 
-fn media_payload(base: &str, media: &MediaInfo, offset: f64, tracks: &[SubTrack]) -> Value {
+fn media_payload(base: &str, media: &MediaInfo, offset: f64, has_text: bool) -> Value {
     let url = format!("{base}/{}", hls::MASTER);
     let mut m = json!({
         "contentId": url,
@@ -716,27 +702,7 @@ fn media_payload(base: &str, media: &MediaInfo, offset: f64, tracks: &[SubTrack]
     if let Some(d) = media.duration {
         m["duration"] = json!((d - offset).max(0.0));
     }
-    if !tracks.is_empty() {
-        let list: Vec<Value> = tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let id = i as i64 + 1;
-                let mut track = json!({
-                    "trackId": id,
-                    "type": "TEXT",
-                    "subtype": "SUBTITLES",
-                    "trackContentId": format!("{base}/{}", hls::subtitle_file(id)),
-                    "trackContentType": "text/vtt",
-                    "name": t.name,
-                });
-                if let Some(l) = &t.language {
-                    track["language"] = json!(l);
-                }
-                track
-            })
-            .collect();
-        m["tracks"] = json!(list);
+    if has_text {
         m["textTrackStyle"] = json!({
             "backgroundColor": "#00000000",
             "edgeType": "OUTLINE",

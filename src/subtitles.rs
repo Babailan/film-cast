@@ -18,14 +18,6 @@ pub struct Cue {
     pub text: String,
 }
 
-/// One subtitle track ready to hand to the TV.
-#[derive(Debug, Clone)]
-pub struct SubTrack {
-    pub name: String,
-    pub language: Option<String>,
-    pub cues: Arc<Vec<Cue>>,
-}
-
 /// Which subtitles to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubtitleChoice {
@@ -103,8 +95,7 @@ pub fn extract_embedded(
     pipeline.add_many([&src, &parse])?;
     src.link(&parse)?;
 
-    type Raw = Vec<(Option<f64>, Option<f64>, String)>;
-    let collected: Arc<Mutex<Vec<Raw>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
+    let collected: Arc<Mutex<Vec<Vec<RawCue>>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
     let seen_subs = Arc::new(Mutex::new(0usize));
     let progress_ns = Arc::new(AtomicU64::new(0));
     {
@@ -209,8 +200,11 @@ pub fn extract_embedded(
         .collect())
 }
 
+/// A subtitle sample from the demuxer: (pts, duration, WebVTT text), seconds.
+pub(crate) type RawCue = (Option<f64>, Option<f64>, String);
+
 /// Turn (pts, duration, text) samples into ordered cues with an end time.
-fn finish_cues(mut raw: Vec<(Option<f64>, Option<f64>, String)>) -> Vec<Cue> {
+pub(crate) fn finish_cues(mut raw: Vec<RawCue>) -> Vec<Cue> {
     raw.retain(|r| r.0.is_some());
     raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let starts: Vec<f64> = raw.iter().map(|r| r.0.unwrap()).collect();
@@ -233,7 +227,7 @@ fn finish_cues(mut raw: Vec<(Option<f64>, Option<f64>, String)>) -> Vec<Cue> {
 }
 
 #[derive(Clone, Copy)]
-enum TextKind {
+pub(crate) enum TextKind {
     Plain,
     Pango,
     Ass,
@@ -241,7 +235,7 @@ enum TextKind {
 }
 
 impl TextKind {
-    fn from_caps(name: &str, s: Option<&gst::StructureRef>) -> Self {
+    pub(crate) fn from_caps(name: &str, s: Option<&gst::StructureRef>) -> Self {
         match name {
             "application/x-ass" | "application/x-ssa" => TextKind::Ass,
             "application/x-subtitle-vtt" | "text/vtt" => TextKind::Vtt,
@@ -255,7 +249,7 @@ impl TextKind {
         }
     }
 
-    fn to_vtt(self, raw: &str) -> String {
+    pub(crate) fn to_vtt(self, raw: &str) -> String {
         match self {
             TextKind::Plain => escape(raw),
             TextKind::Vtt => raw.trim().to_string(),
@@ -292,6 +286,12 @@ fn keep_basic_tags(s: &str) -> String {
         rest = &rest[open + close + 1..];
     }
     out.push_str(rest);
+    // Pango escapes quotes; WebVTT only needs &amp; &lt; &gt;, and some TV
+    // players show other entities literally.
+    let out = out
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"");
     escape_bare_amps(out.trim())
 }
 
@@ -532,7 +532,7 @@ pub fn to_webvtt(cues: &[Cue], offset: f64) -> String {
     out
 }
 
-fn vtt_ts(t: f64) -> String {
+pub(crate) fn vtt_ts(t: f64) -> String {
     let ms = (t * 1000.0).round() as u64;
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -590,6 +590,7 @@ mod tests {
             keep_basic_tags("Tom & Jerry &lt;3"),
             "Tom &amp; Jerry &lt;3"
         );
+        assert_eq!(keep_basic_tags("I&apos;ll say &quot;hi&quot;"), "I'll say \"hi\"");
     }
 
     #[test]

@@ -13,7 +13,7 @@ pulls the stream from there.
       │                                          ▲   │
       ▼                                          │   │ GET master.m3u8,
  [media probe] ─► [stream plan] ─► [HLS session] │   │ video.m3u8, audio.m3u8,
-   GStreamer        copy or          GStreamer   │   │ *.m4s, subs.vtt
+   GStreamer        copy or          GStreamer   │   │ *.m4s, s{k}.m3u8 + .vtt
    Discoverer       transcode        pipeline    │   ▼
                                          │     [HTTP server :42080]
                                          ▼           ▲
@@ -52,7 +52,8 @@ pulls the stream from there.
    CONNECT → heartbeat PING/PONG → `LAUNCH` Default Media Receiver →
    CONNECT to its `transportId` → `LOAD` with `contentType:
    application/x-mpegURL`, `hlsSegmentFormat: fmp4`, `hlsVideoSegmentFormat:
-   fmp4`, `streamType: BUFFERED`, subtitle `tracks`.
+   fmp4`, `streamType: BUFFERED`. The device lists the subtitle renditions it found in
+   `media.tracks` and assigns their ids; `EDIT_TRACKS_INFO` selects one.
 7. **Controller** (`src/controller.rs`) ties it together:
    - **Pacing:** pauses the pipeline when it is more than 90 s ahead of the TV and
      resumes it under 45 s, so a 60 GB remux does not fill the disk at full speed.
@@ -65,11 +66,16 @@ pulls the stream from there.
      otherwise checks where the seek landed. A full VOD playlist (roadmap)
      removes this restart.
    - **Fallback:** if the TV rejects the LOAD of an HEVC copy, it retries with an H.264 transcode.
-8. **Subtitles** (`src/subtitles.rs`): sidecar `.srt` / `.vtt` files and embedded
-   text tracks (SRT/pango markup, ASS/SSA, WebVTT, tx3g). Embedded tracks are read in
-   one demux-only pass over the file (cached per file), converted to WebVTT, shifted
-   to the session's start time, and sent as Cast text tracks. All of them go with
-   LOAD, so switching is an `EDIT_TRACKS_INFO`, including from the TV's own menu.
+8. **Subtitles** (`src/subtitles.rs`, `src/textstream.rs`): sidecar `.srt` / `.vtt`
+   files and embedded text tracks (SRT/pango markup, ASS/SSA, WebVTT, tx3g), converted
+   to WebVTT and streamed as HLS subtitle renditions (`#EXT-X-MEDIA:TYPE=SUBTITLES`).
+   Embedded tracks come from the same demuxer pass as the video: pad probes collect
+   the samples, and a writer thread emits 6 s WebVTT chunks (`s{k}_NNNNN.vtt`) and a
+   growing `EVENT` playlist (`s{k}.m3u8`) once the demuxer is past a chunk's end.
+   Cue times are relative to the session's first frame, with `X-TIMESTAMP-MAP`
+   set from the first segment's `tfdt`. Nothing is read in advance, every text track
+   is in the stream, so switching is an `EDIT_TRACKS_INFO`, including from the TV's
+   own menu. (`film-cast subs FILE N` still exports a whole track in one pass.)
 
 Front ends: `film-cast` (CLI) and `film-cast-gui` (egui desktop app).
 Both drive the same `Controller`.

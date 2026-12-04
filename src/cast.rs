@@ -65,6 +65,18 @@ impl CastMessage {
     }
 }
 
+/// A track as the device lists it in MEDIA_STATUS.
+#[derive(Debug, Clone, Default)]
+pub struct MediaTrack {
+    pub id: i64,
+    /// TEXT, AUDIO or VIDEO.
+    pub kind: String,
+    pub name: Option<String>,
+    pub language: Option<String>,
+    /// For HLS renditions, usually the rendition playlist URL.
+    pub content_id: Option<String>,
+}
+
 /// Latest playback state reported by the receiver.
 #[derive(Debug, Clone, Default)]
 pub struct PlayerStatus {
@@ -79,6 +91,9 @@ pub struct PlayerStatus {
     pub seekable_end: Option<f64>,
     /// Text tracks currently shown (as reported by the device).
     pub active_tracks: Vec<i64>,
+    /// Tracks the device found in the loaded media (HLS renditions get ids
+    /// assigned by the device). Updated whenever a status carries them.
+    pub tracks: Vec<MediaTrack>,
     pub volume: Option<f64>,
     pub muted: bool,
 }
@@ -277,6 +292,8 @@ impl CastClient {
         if !active_tracks.is_empty() {
             req["activeTrackIds"] = json!(active_tracks);
         }
+        // Track ids belong to one LOAD; forget the previous media's.
+        self.status_tx.send_modify(|s| s.tracks.clear());
         let reply = self.request(&tid, NS_MEDIA, req).await?;
         match reply["type"].as_str() {
             Some("MEDIA_STATUS") => reply["status"][0]["mediaSessionId"]
@@ -397,6 +414,21 @@ fn handle_incoming(
                 s.active_tracks = ids.iter().filter_map(Value::as_i64).collect();
             } else if st["playerState"].is_string() {
                 s.active_tracks.clear();
+            }
+            if let Some(tracks) = st["media"]["tracks"].as_array() {
+                s.tracks = tracks
+                    .iter()
+                    .filter_map(|t| {
+                        let text = |k: &str| t[k].as_str().map(str::to_string);
+                        Some(MediaTrack {
+                            id: t["trackId"].as_i64()?,
+                            kind: text("type").unwrap_or_default(),
+                            name: text("name"),
+                            language: text("language"),
+                            content_id: text("trackContentId"),
+                        })
+                    })
+                    .collect();
             }
         });
     }
