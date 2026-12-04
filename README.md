@@ -23,7 +23,7 @@ Download **`film-cast-setup-<version>.exe`** from
 [Releases](https://github.com/Babailan/film-cast/releases) and run it. That's all:
 GStreamer, FFmpeg and the Visual C++ runtime are bundled, so nothing else needs to be
 installed. The installer adds film-cast to the Start Menu, optionally to the desktop,
-allows it through Windows Firewall on private networks, and can be removed from
+allows it through Windows Firewall, and can be removed from
 Settings > Apps.
 
 No admin rights? Download `film-cast-win64.zip` instead, unzip it anywhere and run

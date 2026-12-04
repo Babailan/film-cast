@@ -7,7 +7,7 @@
 ;
 ; Installs the self-contained package (programs + bundled GStreamer) to
 ; Program Files, adds Start Menu / desktop shortcuts, a Windows Firewall rule
-; for private networks (the TV fetches the stream from this PC), and an entry
+; for film-cast (the TV fetches the stream from this PC), and an entry
 ; in Settings > Apps for uninstalling.
 
 Unicode true
@@ -105,12 +105,13 @@ Section "film-cast (required)" SecMain
   WriteRegDWORD HKLM "${UNINST_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
-Section "Allow through Windows Firewall (private networks)" SecFirewall
+Section "Allow through Windows Firewall" SecFirewall
   ; The TV connects to this PC to fetch the stream; without a rule Windows
-  ; asks on first use. Private profile only: not on public Wi-Fi.
+  ; asks on first use. Private and Public profiles: Windows often marks a home
+  ; Wi-Fi as Public, and the rule is limited to film-cast's own programs.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${FW_RULE}"'
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private enable=yes program="$INSTDIR\film-cast-gui.exe"'
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private enable=yes program="$INSTDIR\film-cast.exe"'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private,public enable=yes program="$INSTDIR\film-cast-gui.exe"'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${FW_RULE}" dir=in action=allow profile=private,public enable=yes program="$INSTDIR\film-cast.exe"'
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
@@ -120,7 +121,7 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The film-cast app, command-line tool and its bundled GStreamer."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Let TVs on your home network fetch the stream from this PC (private networks only)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Let TVs on your network fetch the stream from this PC (film-cast programs only)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Put a film-cast shortcut on the desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
