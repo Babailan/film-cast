@@ -99,7 +99,7 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
     let audio_index = prefs
         .audio_index
         .filter(|i| *i < media.audio.len())
-        .unwrap_or(0);
+        .unwrap_or_else(|| media.default_audio());
     let audio = media
         .audio
         .get(audio_index)

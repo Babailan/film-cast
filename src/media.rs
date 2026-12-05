@@ -85,6 +85,22 @@ impl MediaInfo {
         let d = self.duration.filter(|d| *d > 1.0)?;
         Some((self.size_bytes as f64 * 8.0 / d / 1000.0) as u32)
     }
+
+    /// The audio track played when the user picks none: the first English
+    /// one, else the first track.
+    pub fn default_audio(&self) -> usize {
+        self.audio
+            .iter()
+            .position(|a| a.language.as_deref().is_some_and(is_english))
+            .unwrap_or(0)
+    }
+}
+
+/// `en`, `eng`, `en-US`, `English`...
+fn is_english(lang: &str) -> bool {
+    let l = lang.trim().to_ascii_lowercase();
+    let primary = l.split(['-', '_']).next().unwrap_or("");
+    matches!(primary, "en" | "eng" | "english")
 }
 
 pub fn probe(path: &Path) -> Result<MediaInfo> {
@@ -277,5 +293,20 @@ impl std::fmt::Display for MediaInfo {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_english;
+
+    #[test]
+    fn english_codes() {
+        for l in ["en", "eng", "EN", "en-US", "en_GB", "English"] {
+            assert!(is_english(l), "{l}");
+        }
+        for l in ["hin", "hi", "", "fre", "und", "ben"] {
+            assert!(!is_english(l), "{l}");
+        }
     }
 }
