@@ -77,6 +77,9 @@ struct MemInner {
     current: Vec<u8>,
     chunks: VecDeque<Chunk>,
     held_bytes: usize,
+    /// Some chunks were sent and dropped: the oldest held is no longer
+    /// where the run started.
+    dropped: bool,
 }
 
 /// The muxer output of one rendition of a run, kept in memory: the init
@@ -182,6 +185,8 @@ impl MemTrack {
             return Ok(None);
         }
         let lo = match start {
+            // From the run's start, which is gone once anything was dropped.
+            None if m.dropped => return Err(()),
             None => f64::NEG_INFINITY,
             Some(s) if lead_in => match m.chunks.iter().rev().find(|c| c.key && c.t <= s + 0.001) {
                 Some(c) => c.t,
@@ -208,6 +213,7 @@ impl MemTrack {
         while m.chunks.front().is_some_and(|c| c.t < t - 0.001) {
             let c = m.chunks.pop_front().unwrap();
             m.held_bytes -= c.data.len();
+            m.dropped = true;
         }
     }
 }
@@ -584,7 +590,7 @@ impl VodSession {
                     if restarted {
                         bail!("segment {seg} was superseded by another seek");
                     }
-                    self.jump_to_anyway(seg, kind).await?;
+                    self.jump_to_anyway(&run, seg, kind).await?;
                     restarted = true;
                     continue;
                 }
@@ -643,11 +649,11 @@ impl VodSession {
         self.restart_at(seg, if video { "video" } else { "audio" }).await
     }
 
-    /// Restart conversion at segment `seg` (its chunks are gone), unless
-    /// another request already restarted there.
-    async fn jump_to_anyway(&self, seg: u64, kind: &str) -> Result<()> {
+    /// Restart conversion at segment `seg` (its chunks are gone from `run`),
+    /// unless another request already replaced that run.
+    async fn jump_to_anyway(&self, run: &Run, seg: u64, kind: &str) -> Result<()> {
         let _guard = self.switching.lock().await;
-        if self.current().first == seg {
+        if self.current().n != run.n {
             return Ok(());
         }
         self.restart_at(seg, kind).await
@@ -716,7 +722,11 @@ impl VodSession {
     /// Whether the demuxer of this or an earlier run went through `[a, b]`.
     fn text_covered(&self, run: &Run, a: f64, b: f64) -> bool {
         let mut ranges = self.covered.lock().unwrap().clone();
-        ranges.push((run.session.start_time(), run.session.text.covered_secs()));
+        let start = run.session.start_time();
+        ranges.push((start, run.session.text.covered_secs()));
+        // The chunk the TV jumped into starts before this run does; what
+        // came before the jump is not coming, so wait only for the rest.
+        let a = if start > a && start < b { start } else { a };
         covers(ranges, a, b)
     }
 
