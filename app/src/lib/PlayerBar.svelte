@@ -21,7 +21,33 @@
   let volumeTouched = false;
   let lastVolume = 0.5;
 
-  const position = $derived(seekDrag ?? st?.position ?? 0);
+  // The TV reports its position every ~2 s. In between, while it plays, move
+  // on with the clock from the last report so the time runs smoothly.
+  const reportedAt = new WeakMap(); // status object -> when it arrived
+  let now = $state(performance.now());
+  let lastShown = 0;
+  const running = $derived(st?.player_state === "PLAYING" && !st?.busy);
+  $effect(() => {
+    if (!running) return;
+    const id = setInterval(() => (now = performance.now()), 250);
+    return () => clearInterval(id);
+  });
+  const livePosition = $derived.by(() => {
+    const t = now;
+    if (!st) return 0;
+    if (!reportedAt.has(st)) reportedAt.set(st, performance.now());
+    const base = st.position ?? 0;
+    if (!running) return (lastShown = base);
+    // At most 3 s past the last report: if the TV stops answering, stop too.
+    const ahead = Math.min(3, Math.max(0, (t - reportedAt.get(st)) / 1000));
+    let p = Math.min(base + ahead, duration || Infinity);
+    // A report slightly behind the clock would step the time back; hold
+    // instead and let playback catch up.
+    if (p < lastShown && lastShown - p < 1) p = lastShown;
+    return (lastShown = p);
+  });
+
+  const position = $derived(seekDrag ?? livePosition);
   const volume = $derived(volumeDrag ?? st?.volume ?? 0.5);
   const bufferedPct = $derived(duration ? Math.min(100, (st.buffered_until / duration) * 100) : 0);
 
