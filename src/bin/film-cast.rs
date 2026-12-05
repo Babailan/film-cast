@@ -64,6 +64,21 @@ enum Command {
         /// Keep the output directory instead of deleting it.
         #[arg(long)]
         keep: Option<PathBuf>,
+        /// Produce the raw chunks the VOD stream is cut from.
+        #[arg(long)]
+        vod: bool,
+    },
+    /// Serve a file as the VOD stream the TV would get, without a TV (for
+    /// testing with a browser player). Prints the master playlist URL; Enter stops.
+    Serve {
+        file: PathBuf,
+        /// Start position, seconds or h:mm:ss.
+        #[arg(short, long, default_value = "0")]
+        start: String,
+        #[arg(long)]
+        force_transcode: bool,
+        #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
+        port: u16,
     },
     /// Cast a file and control playback from the keyboard.
     Cast {
@@ -176,6 +191,7 @@ async fn run() -> Result<()> {
             no_hevc,
             audio,
             keep,
+            vod,
         } => {
             film_cast::init()?;
             let start = parse_time(&start)?;
@@ -200,7 +216,14 @@ async fn run() -> Result<()> {
             let keep_files = keep.is_some();
             let root = keep.unwrap_or_else(|| std::env::temp_dir().join("film-cast-test"));
             let tracks = film_cast::controller::text_tracks(&media);
-            let session = film_cast::hls::Session::start(&media, &plan, &root, start, tracks)?;
+            let session = film_cast::hls::Session::start_with(
+                &media,
+                &plan,
+                &root,
+                start,
+                tracks,
+                if vod { film_cast::hls::Mode::Vod } else { film_cast::hls::Mode::Event },
+            )?;
             let t0 = std::time::Instant::now();
             session.wait_ready(8.0, Duration::from_secs(120)).await?;
             println!(
@@ -251,6 +274,45 @@ async fn run() -> Result<()> {
             if keep_files {
                 std::mem::forget(session); // keep files for inspection
             }
+        }
+        Command::Serve {
+            file,
+            start,
+            force_transcode,
+            port,
+        } => {
+            film_cast::init()?;
+            let start = parse_time(&start)?;
+            let media = film_cast::media::probe(&file)?;
+            let caps = discovery::DeviceCaps {
+                hevc: true,
+                hevc_10bit: true,
+                max_height: 2160,
+            };
+            let plan = plan::plan(
+                &media,
+                caps,
+                &Prefs {
+                    force_transcode,
+                    ..Default::default()
+                },
+            );
+            println!("plan: {plan}");
+            let streams = film_cast::server::Streams::default();
+            let port = film_cast::server::start(port, streams.clone()).await?;
+            let root = std::env::temp_dir().join("film-cast-serve");
+            let tracks = film_cast::controller::text_tracks(&media);
+            let vod = film_cast::vod::VodSession::start(&media, &plan, &root, start, tracks)?;
+            vod.wait_ready(8.0, Duration::from_secs(120)).await?;
+            streams
+                .write()
+                .unwrap()
+                .insert(vod.id.clone(), film_cast::vod::Stream::Vod(vod.clone()));
+            println!("http://localhost:{port}/s/{}/{}", vod.id, film_cast::hls::MASTER);
+            let mut line = String::new();
+            let _ = BufReader::new(tokio::io::stdin()).read_line(&mut line).await;
+            streams.write().unwrap().clear();
+            drop(vod);
         }
         Command::Cast {
             file,

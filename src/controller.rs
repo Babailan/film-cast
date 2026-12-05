@@ -17,9 +17,10 @@ use crate::discovery::Device;
 use crate::hls::{self, Session};
 use crate::media::{MediaInfo, VideoCodec};
 use crate::plan::{self, Prefs, StreamPlan, VideoAction};
-use crate::server::{self, SessionDirs};
+use crate::server::{self, Streams};
 use crate::subtitles::{self, SubtitleChoice};
 use crate::textstream::{self, TextSource, TextTrack};
+use crate::vod::{Stream, VodSession};
 
 /// Seconds that must be segmented before the TV is told to play.
 const READY_SECS: f64 = 12.0;
@@ -155,7 +156,7 @@ fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
 struct Playback {
     device: Device,
     client: Arc<CastClient>,
-    session: Arc<Session>,
+    session: Stream,
     media: MediaInfo,
     plan: StreamPlan,
     prefs: Prefs,
@@ -168,7 +169,7 @@ struct Playback {
 pub struct Controller {
     port: u16,
     root: PathBuf,
-    dirs: SessionDirs,
+    streams: Streams,
     status: watch::Sender<AppStatus>,
     current: Mutex<Option<Playback>>,
 }
@@ -183,8 +184,8 @@ impl Controller {
             .join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
-        let dirs = SessionDirs::default();
-        let port = server::start(port, dirs.clone())
+        let streams = Streams::default();
+        let port = server::start(port, streams.clone())
             .await
             .with_context(|| format!("could not open HTTP port {port}"))?;
         tracing::info!("HTTP server listening on port {port}");
@@ -195,7 +196,7 @@ impl Controller {
         Ok(Arc::new(Controller {
             port,
             root,
-            dirs,
+            streams,
             status,
             current: Mutex::new(None),
         }))
@@ -329,7 +330,7 @@ impl Controller {
         offset: f64,
         subs: &Subs,
         prefs: &Prefs,
-    ) -> Result<(Arc<Session>, StreamPlan, Vec<Option<i64>>)> {
+    ) -> Result<(Stream, StreamPlan, Vec<Option<i64>>)> {
         match self
             .try_load(client, local_ip, media, &plan, offset, subs)
             .await
@@ -360,7 +361,7 @@ impl Controller {
         plan: &StreamPlan,
         offset: f64,
         subs: &Subs,
-    ) -> Result<(Arc<Session>, Vec<Option<i64>>)> {
+    ) -> Result<(Stream, Vec<Option<i64>>)> {
         self.set(|s| {
             s.message = if plan.reasons.is_empty() {
                 "Preparing stream…".into()
@@ -391,32 +392,40 @@ impl Controller {
         plan: &StreamPlan,
         offset: f64,
         subs: &Subs,
-    ) -> Result<(Arc<Session>, Vec<Option<i64>>)> {
+    ) -> Result<(Stream, Vec<Option<i64>>)> {
         let session = {
             let (media, plan, root) = (media.clone(), plan.clone(), self.root.clone());
             let tracks = subs.tracks.clone();
-            let start = tokio::task::spawn_blocking(move || {
-                Session::start(&media, &plan, &root, offset, tracks)
+            let start = tokio::task::spawn_blocking(move || -> Result<Stream> {
+                if vod_wanted(&media) {
+                    match VodSession::start(&media, &plan, &root, offset, tracks.clone()) {
+                        Ok(v) => return Ok(Stream::Vod(v)),
+                        Err(e) => tracing::warn!("VOD stream failed ({e:#}); using a growing playlist"),
+                    }
+                }
+                Ok(Stream::Event(Session::start(&media, &plan, &root, offset, tracks)?))
             });
             match tokio::time::timeout(hls::STARTUP_STALL, start).await {
                 Ok(joined) => joined??,
                 Err(_) => return Err(hls::StreamStalled.into()),
             }
         };
-        self.dirs
+        self.streams
             .write()
             .unwrap()
-            .insert(session.id.clone(), session.dir.clone());
+            .insert(session.id().to_string(), session.clone());
 
         let result: Result<Vec<Option<i64>>> = async {
             session
                 .wait_ready(READY_SECS, Duration::from_secs(180))
                 .await?;
-            let base = format!("http://{}/s/{}", fmt_host(local_ip, self.port), session.id);
-            let media_json = media_payload(&base, media, offset, !subs.tracks.is_empty());
+            let base = format!("http://{}/s/{}", fmt_host(local_ip, self.port), session.id());
+            // A VOD stream is the whole file: the TV starts at `offset` in it.
+            let (skipped, start_at) = if session.is_vod() { (0.0, offset) } else { (offset, 0.0) };
+            let media_json = media_payload(&base, media, skipped, !subs.tracks.is_empty());
             tracing::info!("LOAD {base}/{}", hls::MASTER);
             self.set(|s| s.message = "Starting playback on the TV…".into());
-            let media_session = client.load(media_json, 0.0, &[]).await?;
+            let media_session = client.load(media_json, start_at, &[]).await?;
             tracing::info!("TV accepted the stream (media session {media_session})");
             let ids = device_track_ids(client, subs.tracks.len()).await;
             let mut wanted = subs.clone();
@@ -434,7 +443,7 @@ impl Controller {
         match result {
             Ok(ids) => Ok((session, ids)),
             Err(e) => {
-                self.dirs.write().unwrap().remove(&session.id);
+                self.streams.write().unwrap().remove(session.id());
                 // Stopping a stuck pipeline can block: do it off the async threads.
                 tokio::task::spawn_blocking(move || drop(session));
                 Err(e)
@@ -444,13 +453,13 @@ impl Controller {
 
     fn end_playback(&self, pb: &Playback) {
         pb.monitor.abort();
-        self.dirs.write().unwrap().remove(&pb.session.id);
+        self.streams.write().unwrap().remove(pb.session.id());
     }
 
     fn spawn_monitor(
         self: &Arc<Self>,
         client: Arc<CastClient>,
-        session: Arc<Session>,
+        session: Stream,
         duration: Option<f64>,
         timebase: Arc<AtomicU8>,
     ) -> JoinHandle<()> {
@@ -458,7 +467,7 @@ impl Controller {
         let mut rx = client.status();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
-            let mut watch = PlaybackWatch::new(&session.id);
+            let mut watch = PlaybackWatch::new(session.id());
             loop {
                 tokio::select! {
                     _ = tick.tick() => { let _ = client.get_media_status().await; }
@@ -597,6 +606,11 @@ impl Controller {
         let target = target
             .clamp(0.0, pb.media.duration.unwrap_or(f64::MAX) - 1.0)
             .max(0.0);
+        if pb.session.is_vod() {
+            // The TV has the whole file: it seeks by itself.
+            tracing::info!("seek to {}", crate::fmt_time(target));
+            return pb.client.seek(target).await;
+        }
         let rel = target - pb.session.start_time();
         let absolute = pb.timebase.load(Ordering::Relaxed) == 2;
         let player_t = if absolute { target } else { rel };
@@ -867,6 +881,13 @@ async fn device_track_ids(client: &CastClient, count: usize) -> Vec<Option<i64>>
         let _ = client.get_media_status().await;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
+}
+
+/// Stream the full-length VOD playlist unless `FILM_CAST_STREAM=event` asks
+/// for the older growing playlist (or the duration is unknown).
+fn vod_wanted(media: &MediaInfo) -> bool {
+    let event = std::env::var("FILM_CAST_STREAM").is_ok_and(|v| v.eq_ignore_ascii_case("event"));
+    !event && media.duration.is_some_and(|d| d > 0.0)
 }
 
 fn fmt_host(ip: IpAddr, port: u16) -> String {

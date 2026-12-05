@@ -93,6 +93,16 @@ impl TextStreams {
         self.demux_pos.fetch_max(ns, Ordering::Relaxed);
     }
 
+    /// Samples collected so far for track `k`.
+    pub(crate) fn raw(&self, k: usize) -> Vec<RawCue> {
+        self.raw[k].lock().unwrap().clone()
+    }
+
+    /// Furthest source-file time the demuxer has delivered, in seconds.
+    pub(crate) fn demux_secs(&self) -> f64 {
+        self.demux_pos.load(Ordering::Relaxed) as f64 / 1e9
+    }
+
     /// Every track has at least one chunk, or the stream is complete.
     pub fn ready(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
@@ -216,7 +226,7 @@ fn playlist(k: usize, chunks: usize, end: Option<f64>) -> String {
 /// every chunk it overlaps leaves merging the copies to the player, and Cast
 /// receivers then cut it short or show it twice. A cue already showing when
 /// the session starts goes into the first chunk.
-fn chunk(cues: &[Cue], start: f64, a: f64, b: f64, timestamp_map: u64) -> String {
+pub(crate) fn chunk(cues: &[Cue], start: f64, a: f64, b: f64, timestamp_map: u64) -> String {
     let mut out = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{timestamp_map},LOCAL:00:00:00.000\n\n");
     for c in cues {
         let (s, e) = ((c.start - start).max(0.0), c.end - start);
@@ -247,17 +257,37 @@ fn first_decode_time_90k(dir: &Path) -> Option<u64> {
     ["v", "a"].iter().find_map(|p| {
         let init = std::fs::read(dir.join(format!("{p}_init00000.mp4"))).ok()?;
         let seg = std::fs::read(dir.join(format!("{p}_00000.m4s"))).ok()?;
-        let mdhd = find_box(&init, &[b"moov", b"trak", b"mdia", b"mdhd"])?;
-        let timescale = match mdhd.first()? {
-            1 => be_u32(mdhd.get(20..24)?),
-            _ => be_u32(mdhd.get(12..16)?),
-        } as u64;
-        let tfdt = find_box(&seg, &[b"moof", b"traf", b"tfdt"])?;
-        let t = match tfdt.first()? {
-            1 => u64::from_be_bytes(tfdt.get(4..12)?.try_into().ok()?),
-            _ => be_u32(tfdt.get(4..8)?) as u64,
-        };
-        (timescale > 0).then(|| (t as u128 * 90_000 / timescale as u128) as u64)
+        let (timescale, t) = (timescale(&init)?, decode_time(&seg)?);
+        Some((t as u128 * 90_000 / timescale as u128) as u64)
+    })
+}
+
+/// Media timescale (`mdhd`) of an fMP4 init segment.
+pub(crate) fn timescale(init: &[u8]) -> Option<u64> {
+    let mdhd = find_box(init, &[b"moov", b"trak", b"mdia", b"mdhd"])?;
+    let t = match mdhd.first()? {
+        1 => be_u32(mdhd.get(20..24)?),
+        _ => be_u32(mdhd.get(12..16)?),
+    } as u64;
+    (t > 0).then_some(t)
+}
+
+/// Track id (`tkhd`) of an fMP4 init segment's first track.
+pub(crate) fn track_id(init: &[u8]) -> Option<u32> {
+    let tkhd = find_box(init, &[b"moov", b"trak", b"tkhd"])?;
+    Some(match tkhd.first()? {
+        1 => be_u32(tkhd.get(20..24)?),
+        _ => be_u32(tkhd.get(12..16)?),
+    })
+}
+
+/// Decode time (`tfdt`) of the first fragment in an fMP4 media segment, in
+/// timescale units.
+pub(crate) fn decode_time(seg: &[u8]) -> Option<u64> {
+    let tfdt = find_box(seg, &[b"moof", b"traf", b"tfdt"])?;
+    Some(match tfdt.first()? {
+        1 => u64::from_be_bytes(tfdt.get(4..12)?.try_into().ok()?),
+        _ => be_u32(tfdt.get(4..8)?) as u64,
     })
 }
 

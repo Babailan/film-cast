@@ -2,20 +2,21 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower_http::cors::CorsLayer;
 
-/// Session id → directory holding that session's files.
-pub type SessionDirs = Arc<RwLock<HashMap<String, PathBuf>>>;
+use crate::vod::Stream;
+
+/// Session id → the stream it serves.
+pub type Streams = Arc<RwLock<HashMap<String, Stream>>>;
 
 static FILES: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -40,12 +41,12 @@ pub fn take_served() -> Served {
 }
 
 /// Bind `0.0.0.0:port` (0 = any free port) and serve in the background.
-pub async fn start(port: u16, dirs: SessionDirs) -> Result<u16> {
+pub async fn start(port: u16, streams: Streams) -> Result<u16> {
     let app = Router::new()
         .route("/", get(|| async { "film-cast" }))
         .route("/s/{session}/{file}", get(serve_file))
         .layer(CorsLayer::permissive())
-        .with_state(dirs);
+        .with_state(streams);
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {
@@ -57,8 +58,9 @@ pub async fn start(port: u16, dirs: SessionDirs) -> Result<u16> {
 }
 
 async fn serve_file(
-    State(dirs): State<SessionDirs>,
+    State(streams): State<Streams>,
     Path((session, file)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let valid = |s: &str| {
         !s.is_empty()
@@ -69,7 +71,7 @@ async fn serve_file(
     if !valid(&session) || !valid(&file) || file.starts_with('.') {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(dir) = dirs.read().unwrap().get(&session).cloned() else {
+    let Some(stream) = streams.read().unwrap().get(&session).cloned() else {
         // Usually a session that was just replaced (seek, track switch).
         tracing::debug!("GET {session}/{file}: no such session");
         return StatusCode::NOT_FOUND.into_response();
@@ -81,8 +83,21 @@ async fn serve_file(
         Some("vtt") => "text/vtt; charset=utf-8",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    match tokio::fs::read(dir.join(&file)).await {
-        Ok(bytes) => {
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_range);
+    // Players read the first bytes of a segment to learn its timestamps.
+    let probe = matches!(range, Some((0, Some(end))) if end < 65_536);
+    let read = match &stream {
+        Stream::Event(s) => tokio::fs::read(s.dir.join(&file))
+            .await
+            .map(Some)
+            .map_err(anyhow::Error::from),
+        Stream::Vod(v) => v.file(&file, probe).await,
+    };
+    match read {
+        Ok(Some(bytes)) => {
             tracing::trace!("GET {session}/{file} ({} bytes)", bytes.len());
             FILES.fetch_add(1, Ordering::Relaxed);
             BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -91,6 +106,28 @@ async fn serve_file(
             } else {
                 "max-age=3600"
             };
+            if let Some((start, end)) = range {
+                let len = bytes.len() as u64;
+                if start >= len {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{len}"))],
+                    )
+                        .into_response();
+                }
+                let end = end.unwrap_or(len - 1).min(len - 1);
+                let part = bytes[start as usize..=end as usize].to_vec();
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (header::CONTENT_TYPE, content_type.to_string()),
+                        (header::CACHE_CONTROL, "no-cache".to_string()),
+                        (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
+                    ],
+                    part,
+                )
+                    .into_response();
+            }
             (
                 [
                     (header::CONTENT_TYPE, content_type),
@@ -100,10 +137,42 @@ async fn serve_file(
             )
                 .into_response()
         }
-        Err(e) => {
-            MISSING.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!("GET {session}/{file}: {e}");
+        Ok(None) => {
+            tracing::debug!("GET {session}/{file}: no such file");
             StatusCode::NOT_FOUND.into_response()
         }
+        Err(e) => {
+            MISSING.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("GET {session}/{file}: {e:#}");
+            match stream {
+                Stream::Event(_) => StatusCode::NOT_FOUND,
+                Stream::Vod(_) => StatusCode::SERVICE_UNAVAILABLE,
+            }
+            .into_response()
+        }
+    }
+}
+
+/// `bytes=a-b` or `bytes=a-` → (a, b).
+fn parse_range(v: &str) -> Option<(u64, Option<u64>)> {
+    let (a, b) = v.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let a = a.trim().parse().ok()?;
+    let b = match b.trim() {
+        "" => None,
+        b => Some(b.parse().ok()?),
+    };
+    Some((a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-2047"), Some((0, Some(2047))));
+        assert_eq!(parse_range("bytes=100-"), Some((100, None)));
+        assert_eq!(parse_range("bytes=-500"), None);
+        assert_eq!(parse_range("items=0-1"), None);
     }
 }

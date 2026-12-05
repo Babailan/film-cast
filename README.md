@@ -11,7 +11,8 @@ Google Cast built in, from Windows (Linux/macOS should work too).
 - **Subtitles:** embedded text tracks (SRT, ASS/SSA, WebVTT, mov_text) and sidecar
   `.srt` / `.vtt` files, switchable during playback. Image subtitles (PGS, VobSub) are
   listed but not shown yet.
-- **Seeking**, pause, volume, audio track switching.
+- **Seeking** anywhere, also with the TV's own remote, landing on the exact second;
+  pause, volume, audio track switching.
 - **Desktop app and CLI.** A library of your videos with thumbnails, a TV picker,
   and a player bar; or ilm-cast cast from a terminal.
 - No accounts, no cloud: your computer serves the stream to the TV over your LAN.
@@ -131,6 +132,8 @@ If the TV rejects a copied HEVC stream, film-cast automatically retries with H.2
 - `FILM_CAST_LOG=film_cast=trace` writes every request and Cast message to the log file;
   `RUST_LOG=film_cast=debug` shows more on the console; `GST_DEBUG=3` gives GStreamer's
   own output instead of routing it to the log.
+- `FILM_CAST_STREAM=event` streams the older growing playlist instead of the full-length one.
+- `film-cast serve Movie.mkv` serves the stream the TV would get, for a browser player.
 - `FILM_CAST_ENCODER=x264enc` forces the CPU encoder if a GPU encoder misbehaves.
 - `film-cast test-stream Movie.mkv --keep out` converts without a TV and keeps
   the HLS output for inspection.

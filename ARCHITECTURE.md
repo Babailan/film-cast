@@ -40,8 +40,20 @@ pulls the stream from there.
 4. **HLS session** (`src/hls.rs`): one GStreamer pipeline per playback:
    `filesrc → parsebin → (copy: h264parse/h265parse | transcode: decodebin →
    videoconvert → videoscale → x264enc) → hlscmafsink` for video and a matching
-   AAC branch to a second `hlscmafsink` for audio. Output is CMAF/fMP4
-   segments (4 s target) plus `EVENT` playlists. A copy can only start a
+   AAC branch to a second `hlscmafsink` for audio. Output is CMAF/fMP4.
+   The TV gets a **full-length VOD playlist** (`src/vod.rs`): the whole file in 2 s
+   segments from the start, `#EXT-X-PLAYLIST-TYPE:VOD` and `#EXT-X-ENDLIST`, so it
+   can seek anywhere with its own remote. Behind it runs one conversion ("run") at
+   a time, cutting video and audio into ~1 s chunks whose decode times are
+   positions in the file (each segment event is rebased so running time equals
+   stream time); a segment is the chunks that start inside its 2 s. When the TV
+   asks for a segment out of order (it jumped past its buffer), the run restarts
+   at the keyframe before it, and that segment carries everything from the
+   keyframe on, so playback starts at exactly the requested time. Shaka reads
+   segment 0 when it loads a stream, only for its timestamp; that is answered
+   with a bare `moof` instead of a restart. Transcoded runs seek to the exact time
+   (`ACCURATE`) and start with a keyframe. `FILM_CAST_STREAM=event` (or an unknown
+   duration) uses the older mode instead: growing `EVENT` playlists, 4 s target. A copy can only start a
    segment at the source's keyframes, often 10 s apart, which makes 30-50 MB
    segments of 4K video; a Google TV stalls while it takes one in, and its
    subtitles freeze and skip. Copied video is therefore cut into ~2 s CMAF
@@ -71,8 +83,10 @@ pulls the stream from there.
      edge advances in real time from LOAD, not with conversion. So it clamps
      forward seeks even when the segments exist (observed on a Google TV device).
      film-cast uses the receiver's `liveSeekableRange` when it reports one, and
-     otherwise checks where the seek landed. A full VOD playlist (roadmap)
-     removes this restart.
+     otherwise checks where the seek landed. With the VOD playlist (the default)
+     a seek is a plain Cast `SEEK`; the restart is only needed in `EVENT` mode.
+     A far seek costs the TV decoding from the keyframe before the target: on a
+     Google TV about real time, so a few seconds for files with 10 s GOPs.
    - **Fallback:** if the TV rejects the LOAD of an HEVC copy, it retries with an H.264 transcode.
 8. **Subtitles** (`src/subtitles.rs`, `src/textstream.rs`): sidecar `.srt` / `.vtt`
    files and embedded text tracks (SRT/pango markup, ASS/SSA, WebVTT, tx3g), converted
@@ -118,13 +132,12 @@ receiver app IDs, private namespaces, names or assets are used. Differences:
 |---|---|---|
 | Processes | UI, server, transcoder and analyzer as separate processes over named-pipe IPC | one process; tokio tasks plus GStreamer threads |
 | Receiver | private custom receiver (hls.js) | Google's public Default Media Receiver |
-| Playlist | full VOD playlist up front; each segment transcoded on demand | progressive `EVENT` playlist; seek outside the produced range restarts the session |
+| Playlist | full VOD playlist up front; each segment transcoded on demand | full VOD playlist up front; conversion restarts at the keyframe before an out-of-order request |
 | Segments | MPEG-TS or fMP4 | fMP4/CMAF only |
 | HW encode | Intel Quick Sync | NVENC, AMF or Quick Sync; x264 fallback |
 
 ## Roadmap
 
-- VOD playlist with a keyframe index (instant seeks anywhere, no restart).
 - Burn-in for image subtitles (PGS/VobSub/DVB), e.g. with `dvdspu`; this forces a transcode.
 - Fall back to x264 automatically when a GPU encoder fails at run time.
 - E-AC-3/AC-3 passthrough for TVs and receivers that support it.

@@ -13,6 +13,7 @@ pub mod plan;
 pub mod server;
 pub mod subtitles;
 pub mod textstream;
+pub mod vod;
 
 /// Default port of the built-in HTTP server the TV pulls the stream from.
 pub const DEFAULT_HTTP_PORT: u16 = 42080;

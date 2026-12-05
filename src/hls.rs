@@ -31,9 +31,23 @@ use crate::textstream::{self, TextStreams, TextTrack};
 pub const TARGET_SEGMENT_SECS: u32 = 4;
 /// Segment length for copied video, cut between the source's keyframes.
 const COPY_CHUNK_SECS: f64 = 2.0;
+/// Chunk length in [`Mode::Vod`], for video and audio alike. Must stay well
+/// under [`crate::vod::SEGMENT_SECS`] so every playlist segment gets a chunk.
+const VOD_CHUNK_SECS: f64 = 1.0;
 pub const MASTER: &str = "master.m3u8";
-const VIDEO_PL: &str = "v.m3u8";
-const AUDIO_PL: &str = "a.m3u8";
+pub(crate) const VIDEO_PL: &str = "v.m3u8";
+pub(crate) const AUDIO_PL: &str = "a.m3u8";
+
+/// How a session's output is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Served as is: growing `EVENT` playlists, subtitle chunks written to disk.
+    Event,
+    /// Raw material for [`crate::vod::VodSession`]: video and audio cut into
+    /// 1 s chunks whose decode times are positions in the source file, and
+    /// subtitle samples only collected.
+    Vod,
+}
 
 /// A session that has produced no audio or video by now is stuck, not slow:
 /// remuxing writes its first files within a second, and even a 4K CPU
@@ -116,6 +130,7 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     pacer: Arc<Pacer>,
     est_kbps: u32,
+    mode: Mode,
     language: Option<String>,
 }
 
@@ -134,6 +149,18 @@ impl Session {
         offset: f64,
         texts: Vec<TextTrack>,
     ) -> Result<Arc<Session>> {
+        Self::start_with(media, plan, root, offset, texts, Mode::Event)
+    }
+
+    pub fn start_with(
+        media: &MediaInfo,
+        plan: &StreamPlan,
+        root: &Path,
+        offset: f64,
+        texts: Vec<TextTrack>,
+        mode: Mode,
+    ) -> Result<Arc<Session>> {
+        let vod = mode == Mode::Vod;
         let id = format!(
             "{:x}",
             std::time::SystemTime::now()
@@ -158,14 +185,18 @@ impl Session {
                 // which may be 10 s apart: 30-50 MB segments of 4K video that
                 // stall the TV's receiver (its subtitles freeze while it
                 // takes one in). Split them into ~2 s CMAF chunks instead.
-                let chunk = matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS);
+                let chunk = if vod {
+                    Some(VOD_CHUNK_SECS)
+                } else {
+                    matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS)
+                };
                 cmaf_sink(&pipeline, &dir, "v", chunk)
             })
             .transpose()?;
         let asink = plan
             .audio
             .as_ref()
-            .map(|_| cmaf_sink(&pipeline, &dir, "a", None))
+            .map(|_| cmaf_sink(&pipeline, &dir, "a", vod.then_some(VOD_CHUNK_SECS)))
             .transpose()?;
 
         let fps = media
@@ -200,6 +231,9 @@ impl Session {
                 if seeking {
                     gate_until_seeked(pad, actual_start.clone());
                 }
+                if vod {
+                    running_time_is_file_time(pad);
+                }
                 let mut links = links.lock().unwrap();
                 // Probes run after the seek gate, so they only see kept data.
                 pace(pad, pacer.clone());
@@ -230,6 +264,14 @@ impl Session {
             // through the first stream pad; the gates drop everything until
             // the post-seek segment arrives on each pad.
             let sent = Arc::new(AtomicBool::new(false));
+            // Copied video has to start at a keyframe. A transcode can start
+            // at the exact time: decoding from the keyframe before it is
+            // quick, encoding frames nobody watches is not.
+            let flags = if vod && matches!(plan.video, Some(VideoAction::TranscodeH264 { .. })) {
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
+            } else {
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE
+            };
             parse.connect_pad_added(move |_, pad| {
                 if sent.swap(true, Ordering::SeqCst) {
                     return;
@@ -238,9 +280,7 @@ impl Session {
                 std::thread::spawn(move || {
                     let seek = gst::event::Seek::new(
                         1.0,
-                        gst::SeekFlags::FLUSH
-                            | gst::SeekFlags::KEY_UNIT
-                            | gst::SeekFlags::SNAP_BEFORE,
+                        flags,
                         gst::SeekType::Set,
                         gst::ClockTime::from_seconds_f64(offset),
                         gst::SeekType::None,
@@ -256,8 +296,8 @@ impl Session {
         let state = Arc::new(Mutex::new(SessionState::default()));
         spawn_bus_watch(&pipeline, state.clone(), stop.clone())?;
 
-        text.init(&dir)?;
-        {
+        if !vod {
+            text.init(&dir)?;
             let (start, state, pl_dir) = (actual_start.clone(), state.clone(), dir.clone());
             let main_pl = if vsink.is_some() { VIDEO_PL } else { AUDIO_PL };
             text.spawn_writer(
@@ -286,6 +326,7 @@ impl Session {
             stop,
             pacer,
             est_kbps,
+            mode,
             language: media
                 .audio
                 .get(plan.audio_index)
@@ -357,7 +398,7 @@ impl Session {
             }
             let media_ready =
                 self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0);
-            if media_ready && self.text.ready() {
+            if media_ready && (self.mode == Mode::Vod || self.text.ready()) {
                 return self.write_master();
             }
             if Instant::now() > deadline {
@@ -371,6 +412,22 @@ impl Session {
     }
 
     fn write_master(&self) -> Result<()> {
+        std::fs::write(self.dir.join(MASTER), self.master_playlist()?)?;
+        Ok(())
+    }
+
+    /// Conversion has reached the end of the file.
+    pub(crate) fn eos(&self) -> bool {
+        self.state.lock().unwrap().eos
+    }
+
+    /// Let the demuxer run up to `secs` (source-file time).
+    pub(crate) fn set_pace_limit(&self, secs: f64) {
+        self.pacer.set_limit(secs);
+    }
+
+    /// The master playlist, once the sinks have negotiated caps.
+    pub(crate) fn master_playlist(&self) -> Result<String> {
         let sink_caps = |e: &Option<gst::Element>| {
             e.as_ref()
                 .and_then(|e| e.static_pad("sink"))
@@ -386,8 +443,9 @@ impl Session {
         };
 
         let mut m = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
-        // Copied video is chunked between keyframes (see `cmaf_sink`).
-        if !matches!(self.plan.video, Some(VideoAction::Copy(_))) {
+        // Copied video is chunked between keyframes (see `cmaf_sink`), and
+        // so is all video in VOD mode.
+        if self.mode == Mode::Event && !matches!(self.plan.video, Some(VideoAction::Copy(_))) {
             m.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
         }
         let mut codecs = Vec::new();
@@ -458,8 +516,7 @@ impl Session {
             )),
             (false, false) => bail!("nothing to stream"),
         }
-        std::fs::write(self.dir.join(MASTER), m)?;
-        Ok(())
+        Ok(m)
     }
 }
 
@@ -720,6 +777,37 @@ fn gate_until_seeked(pad: &gst::Pad, actual_start: Arc<Mutex<Option<f64>>>) {
             gst::PadProbeReturn::Ok
         },
     );
+}
+
+/// Rebase every segment on `pad` so running time equals stream time (the
+/// position in the file). The muxers derive decode times from running time,
+/// so each session's `tfdt`s then match the full-length VOD playlist, whatever
+/// position the session started at.
+fn running_time_is_file_time(pad: &gst::Pad) {
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        let rebased = match &info.data {
+            Some(gst::PadProbeData::Event(ev)) => match ev.view() {
+                gst::EventView::Segment(s) => {
+                    s.segment().downcast_ref::<gst::ClockTime>().and_then(|seg| {
+                        let time = seg.time().unwrap_or(gst::ClockTime::ZERO);
+                        (seg.base() != Some(time)).then(|| {
+                            let mut seg = seg.clone();
+                            seg.set_base(time);
+                            gst::event::Segment::builder(&seg)
+                                .seqnum(ev.seqnum())
+                                .build()
+                        })
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ev) = rebased {
+            info.data = Some(gst::PadProbeData::Event(ev));
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Fixed caps of the stream behind `pad`: negotiated caps if any, else the
