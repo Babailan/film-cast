@@ -15,6 +15,10 @@
   // Slider values while the user drags; null = follow the TV.
   let seekDrag = $state(null);
   let volumeDrag = $state(null);
+  // The slider also reports changes it makes itself (when the stream
+  // loads and its range changes); only a pointer or key on it is the user.
+  let seekTouched = false;
+  let volumeTouched = false;
   let lastVolume = 0.5;
 
   const position = $derived(seekDrag ?? st?.position ?? 0);
@@ -39,18 +43,26 @@
   }
 
   async function commitSeek() {
+    seekTouched = false;
     if (seekDrag == null) return;
     const t = seekDrag;
-    await seek(t);
-    seekDrag = null;
+    try {
+      await seek(t);
+    } finally {
+      seekDrag = null;
+    }
   }
 
   async function commitVolume() {
+    volumeTouched = false;
     if (volumeDrag == null) return;
     const v = volumeDrag;
     if (v > 0) lastVolume = v;
-    await setVolume(v);
-    volumeDrag = null;
+    try {
+      await setVolume(v);
+    } finally {
+      volumeDrag = null;
+    }
   }
 
   function toggleMute() {
@@ -123,7 +135,9 @@
           value={position}
           buffered={bufferedPct}
           disabled={!active || !st?.duration || st?.busy}
-          onValueChange={(v) => (seekDrag = v)}
+          onpointerdown={() => (seekTouched = true)}
+          onkeydown={() => (seekTouched = true)}
+          onValueChange={(v) => seekTouched && (seekDrag = v)}
           onValueCommit={commitSeek}
         />
         <span class="w-14">{active ? time(duration) : "--:--"}</span>
@@ -143,7 +157,9 @@
         step={0.01}
         value={volume}
         disabled={!active}
-        onValueChange={(v) => (volumeDrag = v)}
+        onpointerdown={() => (volumeTouched = true)}
+        onkeydown={() => (volumeTouched = true)}
+        onValueChange={(v) => volumeTouched && (volumeDrag = v)}
         onValueCommit={commitVolume}
       />
     </div>
