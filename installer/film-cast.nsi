@@ -26,6 +26,9 @@ SetCompressor /SOLID lzma
 !define APP "film-cast"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
 !define FW_RULE "film-cast"
+; The app's icon on the installer and uninstaller too.
+!define MUI_ICON "${__FILEDIR__}\..\app\src-tauri\icons\icon.ico"
+!define MUI_UNICON "${__FILEDIR__}\..\app\src-tauri\icons\icon.ico"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"

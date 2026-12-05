@@ -127,7 +127,7 @@ app (`app/`). Both drive the same `Controller`.
 The desktop app is Tauri 2. `app/src-tauri/src/main.rs` wraps the library in
 commands (`discover`, `probe`, `plan_for`, `thumbnail`, `cast`, `seek`,
 `set_subtitle`, ...) and pushes the controller's `AppStatus` to the window as a
-`status` event on every change. The window (`app/src`, Svelte 5 + daisyUI) only
+`status` event on every change. The window (`app/src`, Svelte 5 + shadcn-svelte) only
 sends commands and renders state; video never passes through it, so the web view
 adds no streaming cost. Thumbnails are one frame decoded by `playbin` and
 `convert-sample` (`app/src-tauri/src/thumbnail.rs`), sent as a BMP data URL. The

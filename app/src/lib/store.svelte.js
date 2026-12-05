@@ -147,7 +147,7 @@ export function choice(path) {
   const m = app.media[path];
   const c = app.choices[path] ?? {};
   return {
-    audio: c.audio ?? 0,
+    audio: c.audio ?? m?.default_audio ?? 0,
     subtitle: c.subtitle ?? m?.default_subtitle ?? "off",
   };
 }

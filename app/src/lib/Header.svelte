@@ -1,88 +1,165 @@
 <script>
-  import { app, scan, persist, device, openLogs } from "./store.svelte.js";
+  import { app, scan, persist, device, openLogs, logProblem } from "./store.svelte.js";
   import Icon from "./Icon.svelte";
+  import Logo from "./Logo.svelte";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+  import { Button } from "$lib/components/ui/button/index.js";
+  import { Spinner } from "$lib/components/ui/spinner/index.js";
+  import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { onMount } from "svelte";
+
+  // The window has no system title bar: this bar is it (drag to move,
+  // double-click to maximize) and carries the window buttons.
+  const win = getCurrentWindow();
+  let maximized = $state(false);
+  onMount(() => {
+    let unlisten;
+    const sync = async () => (maximized = await win.isMaximized());
+    sync();
+    win.onResized(sync).then((u) => (unlisten = u));
+    return () => unlisten?.();
+  });
 
   const current = $derived(device());
+  // The dot in the picker: green when the TV is there, pulsing while it plays.
+  const casting = $derived(!!app.status?.title && current && app.status?.device === current.name);
 
   function pick(id) {
     app.deviceId = id;
     persist();
-    document.activeElement?.blur();
+  }
+
+  // Opens in the default browser, not in this window.
+  const REPORT_URL = "https://github.com/Babailan/film-cast/issues/new";
+  function report() {
+    openUrl(REPORT_URL).catch((e) => logProblem("error", `open report page: ${e}`));
+  }
+
+  function quality(d) {
+    return d.hevc ? `${d.max_height === 2160 ? "4K" : "1080p"} · HEVC` : "H.264 only";
   }
 </script>
 
-<header class="flex items-center gap-4 border-b border-base-300 bg-base-100 px-5 py-3">
-  <div class="flex items-center gap-2.5">
-    <div class="grid size-9 place-items-center rounded-xl bg-gradient-to-br from-primary to-secondary text-primary-content shadow-md">
-      <Icon name="cast" class="size-5" />
-    </div>
-    <span class="text-lg font-semibold tracking-tight">film-cast</span>
+<header data-tauri-drag-region class="grid h-12 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-b bg-background pl-3">
+  <!-- Brand -->
+  <div data-tauri-drag-region class="flex items-center gap-2.5">
+    <Logo class="pointer-events-none size-7" />
+    <span class="pointer-events-none text-sm font-semibold tracking-tight">film-cast</span>
   </div>
 
-  <div class="flex-1"></div>
-
-  <div class="dropdown dropdown-end">
-    <div
-      tabindex="0"
-      role="button"
-      class="btn btn-ghost h-auto min-h-11 gap-3 rounded-xl border border-base-300 px-3 py-1.5 font-normal normal-case"
-    >
-      <Icon name="tv" class="size-5 text-secondary" />
-      <div class="text-left leading-tight">
-        {#if current}
-          <div class="text-sm font-medium">{current.name}</div>
-          <div class="text-xs text-base-content/50">
-            {current.model || current.address.split(":")[0]}
-          </div>
-        {:else if app.scanning}
-          <div class="text-sm">Looking for TVs…</div>
-        {:else}
-          <div class="text-sm">No TV found</div>
-          <div class="text-xs text-base-content/50">Turn it on, then refresh</div>
-        {/if}
-      </div>
-      <svg class="size-4 opacity-50" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
-    </div>
-    <ul
-      tabindex="-1"
-      class="menu dropdown-content z-30 mt-2 w-72 rounded-box border border-base-300 bg-base-100 p-2 shadow-xl"
-    >
-      {#each app.devices as d (d.id)}
-        <li>
-          <button class:menu-active={d.id === app.deviceId} onclick={() => pick(d.id)}>
-            <Icon name="tv" class="size-4" />
-            <div class="flex-1 text-left">
-              <div>{d.name}</div>
-              <div class="text-xs opacity-60">
-                {d.address.split(":")[0]} · {d.hevc ? `up to ${d.max_height === 2160 ? "4K" : "1080p"}, HEVC` : "H.264 only"}
-              </div>
+  <!-- TV picker, centered -->
+  <DropdownMenu.Root>
+    <DropdownMenu.Trigger>
+      {#snippet child({ props })}
+        <button
+          {...props}
+          class="group flex h-8 w-80 items-center gap-2.5 rounded-full border bg-muted/40 pr-3 pl-3.5 text-left text-sm transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-expanded:bg-muted"
+        >
+          <span class="relative flex size-2 shrink-0">
+            {#if casting}
+              <span class="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60"></span>
+            {/if}
+            <span
+              class="relative inline-flex size-2 rounded-full"
+              class:bg-emerald-400={current}
+              class:bg-muted-foreground={!current && !app.scanning}
+              class:bg-amber-400={!current && app.scanning}
+              class:animate-pulse={!current && app.scanning}
+            ></span>
+          </span>
+          <Icon name="tv" class="size-4 shrink-0 text-muted-foreground" />
+          <span class="min-w-0 flex-1 truncate">
+            {#if current}
+              <span class="font-medium">{current.name}</span>
+              <span class="text-muted-foreground"> · {quality(current)}</span>
+            {:else if app.scanning}
+              <span class="text-muted-foreground">Looking for TVs…</span>
+            {:else}
+              <span class="text-muted-foreground">No TV found. Turn it on, then refresh</span>
+            {/if}
+          </span>
+          <svg class="size-4 shrink-0 text-muted-foreground transition-transform group-aria-expanded:rotate-180" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
+        </button>
+      {/snippet}
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Content class="w-80" align="center" sideOffset={6}>
+      <DropdownMenu.Group>
+        <DropdownMenu.Label>TVs on this network</DropdownMenu.Label>
+        {#each app.devices as d (d.id)}
+          <DropdownMenu.Item class="gap-3 py-2" onSelect={() => pick(d.id)}>
+            <Icon name="tv" class="size-4 text-muted-foreground" />
+            <div class="min-w-0 flex-1">
+              <div class="truncate">{d.name}</div>
+              <div class="text-xs text-muted-foreground">{d.address.split(":")[0]} · {quality(d)}</div>
             </div>
-          </button>
-        </li>
+            {#if d.id === app.deviceId}
+              <Icon name="check" class="size-4" />
+            {/if}
+          </DropdownMenu.Item>
+        {:else}
+          <DropdownMenu.Item disabled>{app.scanning ? "Searching…" : "No TVs on this network"}</DropdownMenu.Item>
+        {/each}
+      </DropdownMenu.Group>
+    </DropdownMenu.Content>
+  </DropdownMenu.Root>
+
+  <!-- Actions + window buttons -->
+  <div data-tauri-drag-region class="flex h-full items-center justify-end gap-1">
+    <Button variant="ghost" size="sm" title="Report a problem on GitHub (opens your browser)" onclick={report}>
+      <Icon name="flag" class="size-3.5" /> Report
+    </Button>
+    <Button variant="ghost" size="icon" title="Open the log files (to report a problem)" onclick={openLogs}>
+      <Icon name="log" class="size-4" />
+    </Button>
+    <Button variant="ghost" size="icon" title="Look for TVs again" disabled={app.scanning} onclick={scan}>
+      {#if app.scanning}
+        <Spinner />
       {:else}
-        <li class="menu-disabled"><span>{app.scanning ? "Searching…" : "No TVs on this network"}</span></li>
-      {/each}
-    </ul>
+        <Icon name="refresh" class="size-4" />
+      {/if}
+    </Button>
+
+    <div class="mx-1 h-5 w-px bg-border"></div>
+
+    <div class="flex h-full">
+      <button class="winbtn" title="Minimize" aria-label="Minimize" onclick={() => win.minimize()}>
+        <svg viewBox="0 0 10 10" class="size-2.5"><path d="M0 5h10" stroke="currentColor" stroke-width="1" /></svg>
+      </button>
+      <button
+        class="winbtn"
+        title={maximized ? "Restore" : "Maximize"}
+        aria-label={maximized ? "Restore" : "Maximize"}
+        onclick={() => win.toggleMaximize()}
+      >
+        {#if maximized}
+          <svg viewBox="0 0 10 10" class="size-2.5" fill="none" stroke="currentColor" stroke-width="1"><path d="M2.5 2.5V.5h7v7h-2M.5 2.5h7v7h-7z" /></svg>
+        {:else}
+          <svg viewBox="0 0 10 10" class="size-2.5" fill="none" stroke="currentColor" stroke-width="1"><rect x=".5" y=".5" width="9" height="9" /></svg>
+        {/if}
+      </button>
+      <button class="winbtn winbtn-close" title="Close" aria-label="Close" onclick={() => win.close()}>
+        <svg viewBox="0 0 10 10" class="size-2.5" stroke="currentColor" stroke-width="1"><path d="M.5.5l9 9M9.5.5l-9 9" /></svg>
+      </button>
+    </div>
   </div>
-
-  <button
-    class="btn btn-square btn-ghost rounded-xl"
-    title="Open the log files (to report a problem)"
-    onclick={openLogs}
-  >
-    <Icon name="log" />
-  </button>
-
-  <button
-    class="btn btn-square btn-ghost rounded-xl"
-    title="Look for TVs again"
-    disabled={app.scanning}
-    onclick={scan}
-  >
-    {#if app.scanning}
-      <span class="loading loading-spinner loading-sm"></span>
-    {:else}
-      <Icon name="refresh" />
-    {/if}
-  </button>
 </header>
+
+<style>
+  .winbtn {
+    display: grid;
+    place-items: center;
+    width: 2.875rem;
+    height: 100%;
+    color: var(--muted-foreground);
+    transition: background-color 0.1s, color 0.1s;
+  }
+  .winbtn:hover {
+    background: var(--muted);
+    color: var(--foreground);
+  }
+  .winbtn-close:hover {
+    background: #c42b1c;
+    color: #fff;
+  }
+</style>

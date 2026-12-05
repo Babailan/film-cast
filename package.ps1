@@ -206,7 +206,7 @@ film-cast bundles third-party software in the gstreamer folder:
   vorbis, flac, mpg123, ...) under their own open-source licences.
 - Microsoft Visual C++ runtime DLLs, redistributable under the Visual Studio
   licence terms.
-- Tauri, Svelte, Tailwind CSS and daisyUI (the desktop app's window and
+- Tauri, Svelte, Tailwind CSS, shadcn-svelte and bits-ui (the desktop app's window and
   front end, built into film-cast-gui.exe): MIT / Apache-2.0.
   The window is drawn by Microsoft Edge WebView2, which is part of Windows.
 

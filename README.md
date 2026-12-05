@@ -56,7 +56,7 @@ These development builds use the installed GStreamer (default install folders,
 `GSTREAMER_1_0_ROOT_MSVC_X86_64`, or `PATH`). `film-cast.bat` also starts the app.
 
 The desktop app is [Tauri](https://tauri.app) 2 with a [Svelte](https://svelte.dev) 5,
-Tailwind CSS and [daisyUI](https://daisyui.com) front end in `app\`; its Rust side,
+Tailwind CSS and [shadcn-svelte](https://shadcn-svelte.com) front end in `app\`; its Rust side,
 `app\src-tauri`, calls the same library as the CLI. The built UI is embedded in
 the exe, so after changing `app\src` run `npm run build` in `app\` and rebuild.
 The theme is the `filmcast` block in `app\src\app.css`.

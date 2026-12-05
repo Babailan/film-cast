@@ -1,6 +1,6 @@
 //! film-cast desktop app: a Tauri window around the film-cast library.
 //!
-//! The web front end (app/src, Svelte + daisyUI) only sends commands and
+//! The web front end (app/src, Svelte + shadcn-svelte) only sends commands and
 //! receives status; discovery, conversion, the HTTP server and the Cast
 //! session all run here, in the same library the CLI uses.
 
@@ -109,6 +109,8 @@ struct MediaDto {
     subtitles: Vec<SubtitleDto>,
     /// The subtitle shown when the user picks nothing ("file" or "off").
     default_subtitle: String,
+    /// The audio track played when the user picks none (English if any).
+    default_audio: usize,
 }
 
 #[derive(Serialize)]
@@ -248,6 +250,7 @@ fn media_dto(m: &MediaInfo) -> MediaDto {
             })
             .collect(),
         default_subtitle: default_subtitle.into(),
+        default_audio: m.default_audio(),
     }
 }
 
@@ -539,6 +542,7 @@ fn main() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
             // Push status to the UI whenever it changes (position ticks included).

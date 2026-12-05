@@ -3,6 +3,9 @@
   import { app, addFiles, removeFile, clearFiles, castFile, isPlaying, persist } from "./store.svelte.js";
   import { length, resolution, size, fileName } from "./format.js";
   import Icon from "./Icon.svelte";
+  import { Button } from "$lib/components/ui/button/index.js";
+  import { Badge } from "$lib/components/ui/badge/index.js";
+  import { Skeleton } from "$lib/components/ui/skeleton/index.js";
 
   const EXTENSIONS = ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg"];
 
@@ -25,31 +28,31 @@
   <div class="flex items-center gap-3 px-6 pt-5 pb-3">
     <h2 class="text-xl font-semibold">Library</h2>
     {#if app.files.length}
-      <span class="badge badge-ghost badge-sm">{app.files.length}</span>
+      <Badge variant="secondary">{app.files.length}</Badge>
     {/if}
     <div class="flex-1"></div>
     {#if app.files.length}
-      <button class="btn btn-ghost btn-sm" onclick={clearFiles}>
-        <Icon name="trash" class="size-4" /> Clear
-      </button>
+      <Button variant="ghost" size="sm" onclick={clearFiles}>
+        <Icon name="trash" class="size-3.5" /> Clear
+      </Button>
     {/if}
-    <button class="btn btn-primary btn-sm" onclick={browse}>
-      <Icon name="plus" class="size-4" /> Add videos
-    </button>
+    <Button size="sm" onclick={browse}>
+      <Icon name="plus" class="size-3.5" /> Add videos
+    </Button>
   </div>
 
   {#if !app.files.length}
     <div class="flex flex-1 items-center justify-center p-6">
       <button
-        class="flex w-full max-w-lg flex-col items-center gap-4 rounded-box border-2 border-dashed border-base-300 px-8 py-14 text-center transition hover:border-primary/60 hover:bg-base-100/50"
+        class="flex w-full max-w-lg flex-col items-center gap-4 rounded-xl border-2 border-dashed px-8 py-14 text-center transition hover:border-foreground/30 hover:bg-muted/30"
         onclick={browse}
       >
-        <div class="grid size-16 place-items-center rounded-2xl bg-primary/15 text-primary">
+        <div class="grid size-16 place-items-center rounded-2xl bg-muted text-foreground">
           <Icon name="film" class="size-8" />
         </div>
         <div>
           <p class="text-lg font-semibold">Drop videos here</p>
-          <p class="mt-1 text-sm text-base-content/60">
+          <p class="mt-1 text-sm text-muted-foreground">
             or click to browse. MKV, MP4, AVI, WebM and more: anything your TV can't play is converted on the fly.
           </p>
         </div>
@@ -65,49 +68,50 @@
           <div
             role="button"
             tabindex="0"
-            class="group relative flex cursor-pointer flex-col overflow-hidden rounded-box bg-base-100 text-left shadow-sm ring-2 transition hover:-translate-y-0.5 hover:shadow-lg"
-            class:ring-primary={app.selected === path}
+            class="group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-card text-left ring-2 transition hover:-translate-y-0.5 hover:shadow-lg"
+            class:ring-ring={app.selected === path}
             class:ring-transparent={app.selected !== path}
             onclick={() => select(path)}
             ondblclick={() => castFile(path)}
             onkeydown={(e) => e.key === "Enter" && castFile(path)}
           >
-            <div class="relative aspect-video overflow-hidden bg-base-300">
+            <div class="relative aspect-video overflow-hidden bg-muted">
               {#if thumb}
                 <img src={thumb} alt="" class="size-full object-cover" draggable="false" />
               {:else if thumb === null || m?.error}
-                <div class="grid size-full place-items-center text-base-content/30">
+                <div class="grid size-full place-items-center text-muted-foreground/50">
                   <Icon name="film" class="size-10" stroke={1.5} />
                 </div>
               {:else}
-                <div class="skeleton size-full rounded-none"></div>
+                <Skeleton class="size-full rounded-none" />
               {/if}
 
               <div class="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent"></div>
 
               {#if m?.duration}
-                <span class="badge badge-sm absolute right-2 bottom-2 border-0 bg-black/60 text-white tabular">
+                <Badge class="absolute right-2 bottom-2 bg-black/60 text-white tabular">
                   {length(m.duration)}
-                </span>
+                </Badge>
               {/if}
               {#if playing}
-                <span class="badge badge-primary badge-sm absolute top-2 left-2 gap-1.5 font-medium">
-                  <span class="size-1.5 animate-pulse rounded-full bg-current"></span> On TV
-                </span>
+                <Badge class="absolute top-2 left-2 gap-1.5">
+                  <span class="size-1.5 animate-pulse rounded-full bg-emerald-500"></span> On TV
+                </Badge>
               {/if}
 
-              <button
-                class="btn btn-circle btn-primary absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 scale-90 opacity-0 shadow-lg transition group-hover:scale-100 group-hover:opacity-100"
+              <Button
+                size="icon-lg"
+                class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 scale-90 rounded-full opacity-0 shadow-lg transition group-hover:scale-100 group-hover:opacity-100 hover:bg-primary"
                 title="Cast to TV"
                 onclick={(e) => {
                   e.stopPropagation();
                   castFile(path);
                 }}
               >
-                <Icon name="play" class="size-5 translate-x-px" />
-              </button>
+                <Icon name="play" class="size-4 translate-x-px" />
+              </Button>
               <button
-                class="btn btn-circle btn-xs absolute top-2 right-2 border-0 bg-black/60 text-white opacity-0 transition group-hover:opacity-100 hover:bg-error"
+                class="absolute top-2 right-2 grid size-6 place-items-center rounded-full bg-black/60 text-white opacity-0 transition group-hover:opacity-100 hover:bg-destructive"
                 title="Remove from library"
                 onclick={(e) => {
                   e.stopPropagation();
@@ -123,20 +127,20 @@
                 {m?.title || fileName(path)}
               </p>
               {#if m?.error}
-                <p class="text-xs text-error line-clamp-2">{m.error}</p>
+                <p class="text-xs text-destructive line-clamp-2">{m.error}</p>
               {:else if m}
-                <div class="flex flex-wrap items-center gap-1.5 text-xs text-base-content/60">
+                <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                   {#if m.video}
-                    <span class="badge badge-outline badge-xs">{resolution(m.video)}</span>
-                    <span class="badge badge-outline badge-xs">{m.video.codec}</span>
+                    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{resolution(m.video)}</Badge>
+                    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.codec}</Badge>
                     {#if m.video.bit_depth > 8}
-                      <span class="badge badge-outline badge-xs">{m.video.bit_depth}-bit</span>
+                      <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.bit_depth}-bit</Badge>
                     {/if}
                   {/if}
                   <span class="ml-auto">{size(m.size_bytes)}</span>
                 </div>
               {:else}
-                <div class="skeleton h-4 w-2/3"></div>
+                <Skeleton class="h-4 w-2/3" />
               {/if}
             </div>
           </div>

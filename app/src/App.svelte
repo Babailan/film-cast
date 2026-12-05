@@ -7,6 +7,8 @@
   import Details from "./lib/Details.svelte";
   import PlayerBar from "./lib/PlayerBar.svelte";
   import Icon from "./lib/Icon.svelte";
+  import * as Card from "$lib/components/ui/card/index.js";
+  import * as Alert from "$lib/components/ui/alert/index.js";
 
   let dragging = $state(false);
 
@@ -30,15 +32,17 @@
 
 {#if app.fatal}
   <main class="grid h-full place-items-center p-8">
-    <div class="card bg-base-100 max-w-xl shadow-xl">
-      <div class="card-body gap-4">
-        <div class="flex items-center gap-3 text-error">
-          <Icon name="alert" class="size-7" />
-          <h1 class="card-title">film-cast can't start</h1>
-        </div>
-        <p class="text-base-content/80 whitespace-pre-line">{app.fatal}</p>
-      </div>
-    </div>
+    <Card.Root class="max-w-xl">
+      <Card.Header>
+        <Card.Title class="flex items-center gap-3 text-destructive">
+          <Icon name="alert" class="size-6" />
+          film-cast can&#39;t start
+        </Card.Title>
+      </Card.Header>
+      <Card.Content>
+        <p class="whitespace-pre-line text-muted-foreground">{app.fatal}</p>
+      </Card.Content>
+    </Card.Root>
   </main>
 {:else}
   <div class="flex h-full flex-col">
@@ -52,9 +56,9 @@
 
   {#if dragging}
     <div
-      class="pointer-events-none fixed inset-3 z-40 grid place-items-center rounded-box border-2 border-dashed border-primary bg-primary/10 backdrop-blur-sm"
+      class="pointer-events-none fixed inset-3 z-40 grid place-items-center rounded-xl border-2 border-dashed border-foreground/40 bg-background/70 backdrop-blur-sm"
     >
-      <div class="flex flex-col items-center gap-3 text-primary">
+      <div class="flex flex-col items-center gap-3 text-foreground">
         <Icon name="upload" class="size-12" />
         <p class="text-lg font-semibold">Drop to add to your library</p>
       </div>
@@ -62,15 +66,14 @@
   {/if}
 {/if}
 
-<div class="toast toast-end toast-top z-50 mt-14">
+<div class="pointer-events-none fixed top-16 right-4 z-50 flex w-full max-w-md flex-col items-end gap-2">
   {#each app.toasts as t (t.id)}
-    <div
-      class="alert max-w-md shadow-lg"
-      class:alert-error={t.kind === "error"}
-      class:alert-warning={t.kind === "warning"}
-      class:alert-info={t.kind === "info"}
+    <Alert.Root
+      variant={t.kind === "error" ? "destructive" : "default"}
+      class="pointer-events-auto bg-popover shadow-lg {t.kind === 'warning' ? 'border-amber-500/40 text-amber-400' : ''}"
     >
-      <span class="text-sm">{t.message}</span>
-    </div>
+      <Icon name={t.kind === "info" ? "check" : "alert"} class="size-4" />
+      <Alert.Description class="text-sm {t.kind === 'warning' ? 'text-amber-200/90' : ''}">{t.message}</Alert.Description>
+    </Alert.Root>
   {/each}
 </div>
