@@ -25,7 +25,7 @@
 </script>
 
 <section class="flex min-w-0 flex-1 flex-col">
-  <div class="flex items-center gap-3 px-6 pt-5 pb-3">
+  <div class="flex items-center gap-3 px-6 pt-5 pb-1">
     <h2 class="text-xl font-semibold">Library</h2>
     {#if app.files.length}
       <Badge variant="secondary">{app.files.length}</Badge>
@@ -59,7 +59,8 @@
       </button>
     </div>
   {:else}
-    <div class="flex-1 overflow-y-auto px-6 pb-6">
+    <!-- pt-2: room for the selected card's ring and hover lift, which a scroll box clips. -->
+    <div class="flex-1 overflow-y-auto px-6 pt-2 pb-6">
       <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-5">
         {#each app.files as path (path)}
           {@const m = app.media[path]}
