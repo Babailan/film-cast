@@ -95,6 +95,7 @@ Section "film-cast (required)" SecMain
 
   ; Upgrade: drop the old files first so removed plugins/DLLs don't linger.
   RMDir /r "$INSTDIR\gstreamer"
+  RMDir /r "$INSTDIR\tesseract"
 
   SetOutPath "$INSTDIR"
   File /r "${SOURCE}\*.*"
@@ -149,6 +150,7 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\${APP}"
 
   RMDir /r "$INSTDIR\gstreamer"
+  RMDir /r "$INSTDIR\tesseract"
   Delete "$INSTDIR\film-cast-gui.exe"
   Delete "$INSTDIR\film-cast.exe"
   Delete "$INSTDIR\*.dll"

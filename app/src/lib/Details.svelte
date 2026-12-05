@@ -1,5 +1,5 @@
 <script>
-  import { app, choice, setAudio, setSubtitle, castFile, isPlaying, planFor, persist } from "./store.svelte.js";
+  import { app, choice, setAudio, setSubtitle, setBurn, castFile, isPlaying, planFor, persist } from "./store.svelte.js";
   import { length, resolution, size, fileName } from "./format.js";
   import Icon from "./Icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -28,13 +28,16 @@
     // Re-plan when the file, TV, audio or subtitle track (an image track is
     // burned in) or options change.
     const p = path;
-    void app.deviceId, picked?.audio, picked?.subtitle, app.options.forceTranscode, app.options.noHevc;
+    void app.deviceId, picked?.audio, picked?.subtitle, picked?.burn, app.options.forceTranscode, app.options.noHevc;
     plan = null;
     if (p && m && !m.error) planFor(p).then((r) => p === app.selected && (plan = r));
   });
 
   const audioLabel = $derived(m?.audio?.find((a) => a.index === audioShown)?.label ?? "");
-  const subtitleLabel = $derived(m?.subtitles?.find((s) => s.key === subtitleShown)?.label ?? "");
+  const subtitleOption = $derived(m?.subtitles?.find((s) => s.key === subtitleShown));
+  const subtitleLabel = $derived(subtitleOption?.label ?? "");
+  // Picture tracks (PGS, VobSub, DVB) are read as text unless burned in.
+  const burnShown = $derived(subtitleOption?.burn_only || (playing ? app.status.subtitle_burned : picked?.burn));
   let advancedOpen = $state(false);
 
   function option(name, value) {
@@ -113,6 +116,9 @@
             <ul class="mt-2 space-y-1 text-xs text-muted-foreground">
               <li>Video: {plan.video}</li>
               <li>Audio: {plan.audio}</li>
+              {#if plan.subtitles}
+                <li>Subtitles: {plan.subtitles}</li>
+              {/if}
             </ul>
             {#if plan.reasons.length}
               <p class="mt-2 text-xs text-muted-foreground/80">{plan.reasons.join("; ")}</p>
@@ -156,6 +162,26 @@
           </Select.Root>
           {#if m.subtitles.length === 1}
             <span class="text-xs text-muted-foreground">No subtitles in this file. A .srt next to it is picked up automatically.</span>
+          {/if}
+          {#if subtitleOption?.image}
+            <label class="mt-1 flex cursor-pointer items-start justify-between gap-3 text-sm" class:cursor-default={subtitleOption.burn_only}>
+              <span class="flex flex-col gap-0.5">
+                <span>Burn into the picture</span>
+                <span class="text-xs text-muted-foreground">
+                  {#if subtitleOption.burn_only}
+                    This track can't be read as text, so it is drawn in. Converts the video.
+                  {:else}
+                    Exact look, but converts the video. Off: read as text, video untouched.
+                  {/if}
+                </span>
+              </span>
+              <Switch
+                class="mt-0.5"
+                checked={burnShown}
+                disabled={subtitleOption.burn_only}
+                onCheckedChange={(v) => setBurn(path, v)}
+              />
+            </label>
           {/if}
         </div>
 

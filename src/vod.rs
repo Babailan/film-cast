@@ -304,7 +304,7 @@ impl VodSession {
                 .as_nanos()
         );
         let lookahead = match plan.video {
-            Some(VideoAction::TranscodeH264 { .. }) => LOOKAHEAD_TRANSCODE_SECS,
+            Some(VideoAction::Transcode { .. }) => LOOKAHEAD_TRANSCODE_SECS,
             _ => LOOKAHEAD_COPY_SECS,
         };
         let first = segment_at(offset.clamp(0.0, duration));
@@ -696,7 +696,7 @@ impl VodSession {
         self.covered
             .lock()
             .unwrap()
-            .push((run.session.start_time(), text.demux_secs()));
+            .push((run.session.start_time(), text.covered_secs()));
     }
 
     fn text_playlist(&self, k: usize) -> String {
@@ -716,7 +716,7 @@ impl VodSession {
     /// Whether the demuxer of this or an earlier run went through `[a, b]`.
     fn text_covered(&self, run: &Run, a: f64, b: f64) -> bool {
         let mut ranges = self.covered.lock().unwrap().clone();
-        ranges.push((run.session.start_time(), run.session.text.demux_secs()));
+        ranges.push((run.session.start_time(), run.session.text.covered_secs()));
         covers(ranges, a, b)
     }
 
@@ -731,11 +731,15 @@ impl VodSession {
         let b = (a + TEXT_SECS).min(self.duration);
         let cues = match &track.source {
             TextSource::File(cues) => cues.to_vec(),
-            TextSource::Embedded(_) => {
-                let deadline = Instant::now() + TEXT_WAIT;
+            source @ (TextSource::Embedded(_) | TextSource::Ocr(_)) => {
+                // OCR takes a moment per image, and its cues end only when
+                // the next subtitle is read: give image tracks longer.
+                let lag = source.lag_secs();
+                let wait = if lag > 0.0 { TEXT_WAIT * 2 } else { TEXT_WAIT };
+                let deadline = Instant::now() + wait;
                 let settled = (b + TEXT_SETTLE_SECS).min(self.duration);
                 // The demuxer has to get past the chunk for its cues.
-                self.want(&self.current(), settled + 0.5);
+                self.want(&self.current(), settled + lag + 0.5);
                 let run = loop {
                     let run = self.current();
                     if self.text_covered(&run, a, settled)

@@ -16,7 +16,7 @@ use std::time::Duration;
 use film_cast::controller::{AppStatus, Controller, is_video_file};
 use film_cast::discovery::{self, Device};
 use film_cast::media::{AudioCodec, MediaInfo, VideoCodec};
-use film_cast::plan::{self, AudioAction, Prefs, VideoAction};
+use film_cast::plan::{self, AudioAction, Encode, Prefs, VideoAction};
 use film_cast::subtitles::{self, SubtitleChoice};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -96,6 +96,11 @@ struct SubtitleDto {
     key: String,
     label: String,
     available: bool,
+    /// A picture track (PGS, VobSub, DVB): read as text by OCR, or drawn
+    /// into the picture when burn-in is on.
+    image: bool,
+    /// The picture track can only be burned in (no OCR for it here).
+    burn_only: bool,
 }
 
 #[derive(Serialize)]
@@ -121,6 +126,8 @@ struct PlanDto {
     video_direct: bool,
     video: String,
     audio: String,
+    /// How a picture subtitle track reaches the TV, when one is picked.
+    subtitles: Option<String>,
     reasons: Vec<String>,
 }
 
@@ -137,6 +144,8 @@ struct StatusDto {
     player_state: String,
     volume: Option<f64>,
     subtitle: String,
+    /// The picture subtitle track shown is drawn into the picture.
+    subtitle_burned: bool,
     audio_index: usize,
     message: String,
     busy: bool,
@@ -156,6 +165,7 @@ impl From<&AppStatus> for StatusDto {
             player_state: s.player_state.clone(),
             volume: s.volume,
             subtitle: subtitle_key(s.subtitle),
+            subtitle_burned: s.subtitle_burned,
             audio_index: s.audio_index,
             message: s.message.clone(),
             busy: s.busy,
@@ -247,6 +257,8 @@ fn media_dto(m: &MediaInfo) -> MediaDto {
                 key: subtitle_key(o.choice),
                 label: o.label,
                 available: o.available,
+                image: o.image,
+                burn_only: o.image && !o.readable,
             })
             .collect(),
         default_subtitle: default_subtitle.into(),
@@ -361,6 +373,7 @@ async fn plan_for(
     device_id: Option<String>,
     audio: Option<usize>,
     subtitle: Option<String>,
+    burn_subtitles: Option<bool>,
     force_transcode: bool,
     no_hevc: bool,
 ) -> CmdResult<PlanDto> {
@@ -379,17 +392,22 @@ async fn plan_for(
         force_transcode,
         no_hevc,
         audio_index: audio,
-        // An image track is burned in, which converts the video.
+        // A picture track is read as text, or burned in (converting the video).
         subtitle: subtitle
             .as_deref()
             .map(parse_subtitle)
             .unwrap_or(SubtitleChoice::Off),
+        burn_subtitles: burn_subtitles.unwrap_or(false),
     };
     let p = plan::plan(&media, caps, &prefs);
     let video = match &p.video {
         Some(VideoAction::Copy(c)) => format!("{} · original", codec_name(c)),
-        Some(VideoAction::TranscodeH264 { width, height, .. }) => {
-            format!("Convert to H.264 {width}×{height}")
+        Some(VideoAction::Transcode { codec, width, height, .. }) => {
+            let c = match codec {
+                Encode::H264 => "H.264",
+                Encode::Hevc10 => "HEVC 10-bit",
+            };
+            format!("Convert to {c} {width}×{height}")
         }
         None => "No video".into(),
     };
@@ -398,7 +416,17 @@ async fn plan_for(
         Some(AudioAction::TranscodeAac { channels, .. }) => format!("Convert to AAC {channels} ch"),
         None => "No audio".into(),
     };
-    let video_direct = !matches!(p.video, Some(VideoAction::TranscodeH264 { .. }));
+    let video_direct = !matches!(p.video, Some(VideoAction::Transcode { .. }));
+    let subtitles = match (p.ocr, p.burn) {
+        (Some(_), _) => Some("Subtitles read as text (OCR)".to_string()),
+        (_, Some(i)) => p
+            .reasons
+            .iter()
+            .find(|r| r.contains("drawn into the picture"))
+            .cloned()
+            .or_else(|| Some(format!("{} subtitles drawn into the picture", media.subtitles[i].format))),
+        _ => None,
+    };
     let reasons = p
         .reasons
         .iter()
@@ -414,6 +442,7 @@ async fn plan_for(
         video_direct,
         video,
         audio,
+        subtitles,
         reasons,
     })
 }
@@ -448,6 +477,7 @@ async fn cast(
     path: String,
     audio: Option<usize>,
     subtitle: String,
+    burn_subtitles: Option<bool>,
     force_transcode: bool,
     no_hevc: bool,
 ) -> CmdResult<()> {
@@ -465,6 +495,7 @@ async fn cast(
         no_hevc,
         audio_index: audio,
         subtitle: parse_subtitle(&subtitle),
+        burn_subtitles: burn_subtitles.unwrap_or(false),
     };
     ctl.cast(device, PathBuf::from(path), 0.0, prefs)
         .await
@@ -497,10 +528,14 @@ async fn set_audio(state: State<'_, AppState>, index: usize) -> CmdResult<()> {
 }
 
 #[tauri::command]
-async fn set_subtitle(state: State<'_, AppState>, key: String) -> CmdResult<()> {
+async fn set_subtitle(
+    state: State<'_, AppState>,
+    key: String,
+    burn: Option<bool>,
+) -> CmdResult<()> {
     state
         .ctl()?
-        .set_subtitle(parse_subtitle(&key))
+        .set_subtitle(parse_subtitle(&key), burn.unwrap_or(false))
         .await
         .map_err(err)
 }

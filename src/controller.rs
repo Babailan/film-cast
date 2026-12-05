@@ -45,6 +45,9 @@ pub struct AppStatus {
     pub volume: Option<f64>,
     /// Subtitles currently shown.
     pub subtitle: SubtitleChoice,
+    /// The shown image subtitle track is drawn into the picture (not read
+    /// as text).
+    pub subtitle_burned: bool,
     /// Audio track (index into the file's audio streams).
     pub audio_index: usize,
     pub message: String,
@@ -53,7 +56,7 @@ pub struct AppStatus {
 
 /// Every text track of `media` that can be streamed (sidecar file first).
 pub fn text_tracks(media: &MediaInfo) -> Vec<TextTrack> {
-    prepare_subs(media, SubtitleChoice::Off)
+    prepare_subs(media, SubtitleChoice::Off, false)
         .map(|s| s.tracks)
         .unwrap_or_default()
 }
@@ -73,11 +76,14 @@ struct Subs {
 }
 
 impl Subs {
-    /// Show `choice`: a text rendition, or an image track burned in.
-    fn select(&mut self, media: &MediaInfo, choice: SubtitleChoice) -> Result<()> {
+    /// Show `choice`: a text rendition (an image track read by OCR counts),
+    /// or an image track burned into the picture when `burn` asks for it or
+    /// the track cannot be read as text.
+    fn select(&mut self, media: &MediaInfo, choice: SubtitleChoice, burn: bool) -> Result<()> {
         if let SubtitleChoice::Embedded(i) = choice {
             subtitles::ensure_showable(media, i)?;
-            if subtitles::is_image(media, i) {
+            let readable = self.sources.contains(&choice);
+            if subtitles::is_image(media, i) && (burn || !readable) {
                 self.active = None;
                 self.burned = Some(i);
                 return Ok(());
@@ -129,8 +135,9 @@ impl Subs {
 
 /// All text tracks of `media` (sidecar file first) and the one to show.
 /// Nothing is read from the video file here: embedded tracks are filled in
-/// while the stream is converted.
-fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
+/// while the stream is converted. Image tracks (PGS, VobSub) are streamed as
+/// text too, read by OCR as the film plays, when Tesseract is installed.
+fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice, burn: bool) -> Result<Subs> {
     let mut subs = Subs::default();
     if let Some(p) = subtitles::find_sidecar(&media.path) {
         match subtitles::load(&p) {
@@ -147,10 +154,15 @@ fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
             Err(e) => tracing::warn!("could not read {}: {e}", p.display()),
         }
     }
+    let ocr = crate::ocr::available();
     for (i, s) in media.subtitles.iter().enumerate() {
-        if !s.text {
+        let source = if s.text {
+            TextSource::Embedded(i)
+        } else if ocr && subtitles::can_read(s) {
+            TextSource::Ocr(i)
+        } else {
             continue;
-        }
+        };
         subs.tracks.push(TextTrack {
             name: s
                 .title
@@ -163,11 +175,11 @@ fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
                         .unwrap_or_else(|| format!("Track {}", i + 1))
                 }),
             language: s.language.clone(),
-            source: TextSource::Embedded(i),
+            source,
         });
         subs.sources.push(SubtitleChoice::Embedded(i));
     }
-    subs.select(media, choice)?;
+    subs.select(media, choice, burn)?;
     Ok(subs)
 }
 
@@ -277,7 +289,7 @@ impl Controller {
         tracing::info!("{media}plan: {plan}");
 
         let mut current = self.current.lock().await;
-        let mut subs = prepare_subs(&media, prefs.subtitle)?;
+        let mut subs = prepare_subs(&media, prefs.subtitle, prefs.burn_subtitles)?;
 
         let client = match current.take() {
             Some(pb) if pb.device.id == device.id && pb.client.is_connected() => {
@@ -317,6 +329,7 @@ impl Controller {
             s.duration = media.duration;
             s.position = start;
             s.subtitle = subs.choice();
+            s.subtitle_burned = subs.burned.is_some();
             s.audio_index = plan.audio_index;
             s.busy = false;
             s.message.clear();
@@ -565,24 +578,23 @@ impl Controller {
         pb.client.set_volume(level).await
     }
 
-    /// Switch subtitles during playback. Every text track is already part
-    /// of the stream, so switching between them only tells the TV which one
-    /// to show. Switching to or from an image track (burned into the
-    /// picture) restarts the stream at the current position.
-    pub async fn set_subtitle(self: &Arc<Self>, choice: SubtitleChoice) -> Result<()> {
+    /// Switch subtitles during playback. Every text track (image tracks read
+    /// by OCR included) is already part of the stream, so switching between
+    /// them only tells the TV which one to show. Turning burn-in on or off
+    /// (`burn`: draw an image track into the picture) restarts the stream at
+    /// the current position.
+    pub async fn set_subtitle(self: &Arc<Self>, choice: SubtitleChoice, burn: bool) -> Result<()> {
         let mut cur = self.current.lock().await;
         let Some(pb) = cur.as_mut() else {
             bail!("nothing is playing")
         };
-        tracing::info!("subtitles: {choice:?}");
+        tracing::info!("subtitles: {choice:?}{}", if burn { " (burn in)" } else { "" });
         let mut wanted = pb.subs.clone();
-        wanted.select(&pb.media, choice)?;
-        if wanted.burned.is_some() || pb.subs.burned.is_some() {
-            if wanted.burned == pb.subs.burned && pb.plan.burn == wanted.burned {
-                return Ok(());
-            }
-            let mut prefs = pb.prefs.clone();
-            prefs.subtitle = choice;
+        wanted.select(&pb.media, choice, burn)?;
+        let mut prefs = pb.prefs.clone();
+        prefs.subtitle = choice;
+        prefs.burn_subtitles = burn;
+        if wanted.burned != pb.subs.burned {
             let plan = plan::plan(&pb.media, pb.device.caps(), &prefs);
             let position = self.status.borrow().position;
             tracing::info!("subtitles {choice:?} at {}: {plan}", crate::fmt_time(position));
@@ -610,9 +622,15 @@ impl Controller {
         };
         pb.client.set_active_tracks(&ids).await?;
         pb.subs.active = active;
-        pb.prefs.subtitle = choice;
-        let shown = pb.subs.choice();
-        self.set(|s| s.subtitle = shown);
+        // Only which text track is read by OCR can change here.
+        pb.plan.ocr = plan::plan(&pb.media, pb.device.caps(), &prefs).ocr;
+        pb.prefs = prefs;
+        let (shown, plan_text) = (pb.subs.choice(), pb.plan.to_string());
+        self.set(|s| {
+            s.subtitle = shown;
+            s.subtitle_burned = false;
+            s.plan = plan_text;
+        });
         Ok(())
     }
 
@@ -714,9 +732,11 @@ impl Controller {
         pb.monitor = monitor;
         let (subtitle, audio_index, plan_text) =
             (pb.subs.choice(), pb.plan.audio_index, pb.plan.to_string());
+        let burned = pb.subs.burned.is_some();
         self.set(|s| {
             s.position = target;
             s.subtitle = subtitle;
+            s.subtitle_burned = burned;
             s.audio_index = audio_index;
             s.plan = plan_text;
             s.message.clear();

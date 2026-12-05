@@ -12,14 +12,21 @@
 //! segment's decode time, which is how HLS players line WebVTT up with
 //! fMP4 video.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
 
+use crate::subimage::Event;
 use crate::subtitles::{Cue, RawCue, finish_cues, vtt_ts};
+
+/// Plain text → WebVTT cue text.
+fn escape_vtt(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
 
 /// Length of one subtitle chunk, seconds.
 pub const CHUNK_SECS: f64 = 6.0;
@@ -41,6 +48,21 @@ pub enum TextSource {
     File(Arc<Vec<Cue>>),
     /// Embedded track: index into `MediaInfo::subtitles`.
     Embedded(usize),
+    /// Embedded image track (PGS, VobSub) read as text by OCR: index into
+    /// `MediaInfo::subtitles`.
+    Ocr(usize),
+}
+
+impl TextSource {
+    /// Seconds past a chunk's end the demuxer may have to go before the
+    /// chunk's cues are all known: an OCR cue is complete only once the
+    /// subtitle that clears it has been read.
+    pub fn lag_secs(&self) -> f64 {
+        match self {
+            TextSource::Ocr(_) => OCR_OPEN_MAX_SECS,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Media playlist of text track `k` inside a session directory.
@@ -62,7 +84,31 @@ pub struct TextStreams {
     /// Chunks written so far, per track.
     written: Vec<AtomicU64>,
     finished: AtomicBool,
+    /// Image tracks read as text: OCR work in flight, per track.
+    ocr: Vec<Mutex<OcrState>>,
 }
+
+/// An image subtitle track being read as text. Display events go to a
+/// worker thread in order; a cue is pushed once its end (the next clear or
+/// show) is known.
+#[derive(Default)]
+struct OcrState {
+    /// Times of events sent to the worker and not yet processed.
+    pending: VecDeque<f64>,
+    /// Start of the cue on screen, read but not yet ended.
+    open: Option<f64>,
+    worker: Option<mpsc::Sender<OcrJob>>,
+}
+
+enum OcrJob {
+    Event(Event),
+    /// End of the stream: push whatever is still on screen.
+    Flush,
+}
+
+/// A cue still on screen this long after it started no longer holds
+/// back the chunks it starts in (its end is then estimated).
+const OCR_OPEN_MAX_SECS: f64 = 15.0;
 
 impl TextStreams {
     pub fn new(tracks: Vec<TextTrack>) -> Arc<Self> {
@@ -73,14 +119,117 @@ impl TextStreams {
             demux_pos: AtomicU64::new(0),
             written: (0..n).map(|_| AtomicU64::new(0)).collect(),
             finished: AtomicBool::new(false),
+            ocr: (0..n).map(|_| Mutex::default()).collect(),
         })
+    }
+
+    /// A display event of image track `track`, to be read as text.
+    pub(crate) fn push_image_event(self: &Arc<Self>, track: usize, event: Event) {
+        let time = match &event {
+            Event::Show { time, .. } | Event::Clear { time } => *time,
+        };
+        let mut st = self.ocr[track].lock().unwrap();
+        if st.worker.is_none() {
+            st.worker = self.spawn_ocr_worker(track);
+        }
+        if let Some(w) = &st.worker
+            && w.send(OcrJob::Event(event)).is_ok()
+        {
+            st.pending.push_back(time);
+        }
+    }
+
+    /// The image track's stream ended: its last cue ends here.
+    pub(crate) fn finish_image_track(&self, track: usize) {
+        if let Some(w) = &self.ocr[track].lock().unwrap().worker {
+            let _ = w.send(OcrJob::Flush);
+        }
+    }
+
+    fn spawn_ocr_worker(self: &Arc<Self>, track: usize) -> Option<mpsc::Sender<OcrJob>> {
+        let (tx, rx) = mpsc::channel::<OcrJob>();
+        // Weak: the worker ends when the session (and its sender) goes away.
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name(format!("ocr-{track}"))
+            .spawn(move || {
+                // The cue on screen: start and text.
+                let mut open: Option<(f64, String)> = None;
+                while let Ok(job) = rx.recv() {
+                    let Some(this) = weak.upgrade() else { break };
+                    let (end, next) = match job {
+                        OcrJob::Event(Event::Show { time, bitmap, height }) => {
+                            let t0 = std::time::Instant::now();
+                            // Debugging aid: FILM_CAST_OCR_DUMP=<folder> keeps every image read.
+                            if let (Ok(dir), Some(b)) =
+                                (std::env::var("FILM_CAST_OCR_DUMP"), bitmap.for_ocr(height))
+                            {
+                                let name = format!("t{track}_{:09.3}.pgm", time);
+                                let _ = std::fs::write(Path::new(&dir).join(name), b.to_pgm());
+                            }
+                            let text = match bitmap.for_ocr(height).map(|b| crate::ocr::recognize(&b)) {
+                                Some(Ok(t)) => t,
+                                Some(Err(e)) => {
+                                    tracing::warn!("OCR failed at {time:.2}s: {e:#}");
+                                    String::new()
+                                }
+                                None => String::new(),
+                            };
+                            tracing::debug!(
+                                "OCR track {track} at {time:.2}s in {:.0} ms: {text:?}",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                            (Some(time), (!text.is_empty()).then_some((time, text)))
+                        }
+                        OcrJob::Event(Event::Clear { time }) => (Some(time), None),
+                        OcrJob::Flush => (None, None),
+                    };
+                    if let Some((start, text)) = open.take() {
+                        let dur = end.map(|e| e - start).filter(|d| *d > 0.0);
+                        this.push(track, (Some(start), dur, escape_vtt(&text)));
+                    }
+                    open = next;
+                    let mut st = this.ocr[track].lock().unwrap();
+                    if end.is_some() {
+                        st.pending.pop_front();
+                    }
+                    st.open = open.as_ref().map(|o| o.0);
+                }
+            });
+        match spawned {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::error!("could not start OCR: {e}");
+                None
+            }
+        }
+    }
+
+    /// Source-file time up to which every track's cues are known: where the
+    /// demuxer is, held back by image tracks whose OCR has not caught up or
+    /// whose cue on screen has not ended yet.
+    pub(crate) fn covered_secs(&self) -> f64 {
+        let demux = self.demux_secs();
+        let mut until = demux;
+        for st in &self.ocr {
+            let st = st.lock().unwrap();
+            if let Some(&t) = st.pending.front() {
+                until = until.min(t);
+            }
+            if let Some(s) = st.open
+                && demux - s < OCR_OPEN_MAX_SECS
+            {
+                until = until.min(s);
+            }
+        }
+        until
     }
 
     /// Track that takes embedded subtitle stream `index`, if any.
     pub fn track_for_embedded(&self, index: usize) -> Option<usize> {
         self.tracks
             .iter()
-            .position(|t| matches!(t.source, TextSource::Embedded(i) if i == index))
+            .position(|t| matches!(t.source, TextSource::Embedded(i) | TextSource::Ocr(i) if i == index))
     }
 
     /// A subtitle sample from the demuxer (source-file time).
@@ -129,7 +278,7 @@ impl TextStreams {
         timestamp_map: u64,
         end: Option<f64>,
     ) -> Result<()> {
-        let pos = self.demux_pos.load(Ordering::Relaxed) as f64 / 1e9 - start;
+        let pos = self.covered_secs() - start;
         let complete = match end {
             Some(end) => (end / CHUNK_SECS).ceil().max(1.0) as usize,
             None => ((pos - SETTLE_SECS) / CHUNK_SECS).floor().max(0.0) as usize,
@@ -141,7 +290,7 @@ impl TextStreams {
             }
             let cues = match &track.source {
                 TextSource::File(c) => c.clone(),
-                TextSource::Embedded(_) => {
+                TextSource::Embedded(_) | TextSource::Ocr(_) => {
                     Arc::new(finish_cues(self.raw[k].lock().unwrap().clone()))
                 }
             };

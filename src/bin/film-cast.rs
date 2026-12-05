@@ -67,9 +67,13 @@ enum Command {
         /// Produce the raw chunks the VOD stream is cut from.
         #[arg(long)]
         vod: bool,
-        /// Subtitles, as for `cast`. An image track number burns it in.
+        /// Subtitles, as for `cast` (image tracks: see `--burn-subs`).
         #[arg(long, default_value = "off")]
         subs: String,
+        /// Draw an image subtitle track (PGS, VobSub, DVB) into the picture
+        /// instead of reading it as text: exact look, but converts the video.
+        #[arg(long)]
+        burn_subs: bool,
     },
     /// Serve a file as the VOD stream the TV would get, without a TV (for
     /// testing with a browser player). Prints the master playlist URL; Enter stops.
@@ -80,9 +84,13 @@ enum Command {
         start: String,
         #[arg(long)]
         force_transcode: bool,
-        /// Subtitles, as for `cast`. An image track number burns it in.
+        /// Subtitles, as for `cast` (image tracks: see `--burn-subs`).
         #[arg(long, default_value = "off")]
         subs: String,
+        /// Draw an image subtitle track (PGS, VobSub, DVB) into the picture
+        /// instead of reading it as text: exact look, but converts the video.
+        #[arg(long)]
+        burn_subs: bool,
         #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
         port: u16,
     },
@@ -100,9 +108,14 @@ enum Command {
         audio: Option<usize>,
         /// Subtitles: `auto` (a .srt/.vtt next to the video), `off`, `file`,
         /// or an embedded track number (see `probe`). An image track (PGS,
-        /// VobSub, DVB) is burned into the picture, which converts the video.
+        /// VobSub) is read as text by OCR; DVB, or `--burn-subs`, draws it
+        /// into the picture instead, which converts the video.
         #[arg(long, default_value = "auto")]
         subs: String,
+        /// Draw an image subtitle track (PGS, VobSub, DVB) into the picture
+        /// instead of reading it as text: exact look, but converts the video.
+        #[arg(long)]
+        burn_subs: bool,
         /// Always transcode video to H.264 and audio to AAC.
         #[arg(long)]
         force_transcode: bool,
@@ -200,6 +213,7 @@ async fn run() -> Result<()> {
             keep,
             vod,
             subs,
+            burn_subs,
         } => {
             film_cast::init()?;
             let start = parse_time(&start)?;
@@ -220,6 +234,7 @@ async fn run() -> Result<()> {
                     no_hevc,
                     audio_index: audio,
                     subtitle,
+                    burn_subtitles: burn_subs,
                 },
             );
             println!("  plan: {plan}");
@@ -290,6 +305,7 @@ async fn run() -> Result<()> {
             start,
             force_transcode,
             subs,
+            burn_subs,
             port,
         } => {
             film_cast::init()?;
@@ -308,6 +324,7 @@ async fn run() -> Result<()> {
                 &Prefs {
                     force_transcode,
                     subtitle,
+                    burn_subtitles: burn_subs,
                     ..Default::default()
                 },
             );
@@ -334,6 +351,7 @@ async fn run() -> Result<()> {
             start,
             audio,
             subs,
+            burn_subs,
             force_transcode,
             no_hevc,
             port,
@@ -351,6 +369,7 @@ async fn run() -> Result<()> {
                 no_hevc,
                 audio_index: audio,
                 subtitle,
+                burn_subtitles: burn_subs,
             };
             ctl.cast(dev, file, start, prefs).await?;
             run_console(ctl).await?;
@@ -374,7 +393,7 @@ fn parse_time(s: &str) -> Result<f64> {
 
 async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
     println!(
-        "Keys: [p] pause/resume  [s <time>] seek  [+N/-N] skip seconds  [v <0-100>] volume  [t <n|off|file>] subtitles  [a <n>] audio  [q] stop"
+        "Keys: [p] pause/resume  [s <time>] seek  [+N/-N] skip seconds  [v <0-100>] volume  [t <n|off|file> [burn]] subtitles  [a <n>] audio  [q] stop"
     );
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut status = ctl.status();
@@ -390,7 +409,8 @@ async fn run_console(ctl: std::sync::Arc<Controller>) -> Result<()> {
                     ["p"] => ctl.toggle_pause().await,
                     ["s", t] => match parse_time(t) { Ok(t) => ctl.seek(t).await, Err(e) => Err(e) },
                     ["v", v] => match v.parse::<f64>() { Ok(v) => ctl.set_volume(v / 100.0).await, Err(e) => Err(e.into()) },
-                    ["t", t] => match parse_subs(t) { Ok(c) => ctl.set_subtitle(c).await, Err(e) => Err(e) },
+                    ["t", t] => match parse_subs(t) { Ok(c) => ctl.set_subtitle(c, false).await, Err(e) => Err(e) },
+                    ["t", t, "burn"] => match parse_subs(t) { Ok(c) => ctl.set_subtitle(c, true).await, Err(e) => Err(e) },
                     ["a", a] => match a.parse::<usize>() { Ok(i) => ctl.set_audio(i).await, Err(e) => Err(e.into()) },
                     [skip] if skip.starts_with('+') || skip.starts_with('-') => match skip.parse::<f64>() {
                         Ok(d) => ctl.seek(pos + d).await,

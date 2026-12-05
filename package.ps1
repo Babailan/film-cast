@@ -9,6 +9,8 @@
   (installer\film-cast.nsi). The folder holds:
 
     film-cast-gui.exe, film-cast.exe     the programs
+    tesseract\                           Tesseract OCR + English data, when
+                                         installed here (picture subtitles)
     vcruntime140*.dll, msvcp140*.dll     Visual C++ runtime (app-local)
     gstreamer\bin\                       GStreamer, GLib and FFmpeg DLLs
     gstreamer\lib\gstreamer-1.0\         only the plugins film-cast uses
@@ -216,6 +218,35 @@ film-cast bundles third-party software in the gstreamer folder:
 The GStreamer binaries are the unmodified official MSVC x86_64 build from
 $gst
 "@ | Set-Content (Join-Path $Output 'THIRD-PARTY.txt') -Encoding utf8
+
+# Tesseract reads picture subtitles (PGS, VobSub) as text. Bundled as its
+# own folder: tesseract.exe, the DLLs next to it, English data only.
+# Without it the app still runs; picture subtitles are then burned in.
+$tess = @(
+    $env:FILM_CAST_TESSERACT,
+    (Join-Path $env:ProgramFiles 'Tesseract-OCR\tesseract.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Tesseract-OCR\tesseract.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Tesseract-OCR\tesseract.exe')
+) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+if ($tess) {
+    $tessDir = Split-Path $tess
+    $tessOut = New-Item -ItemType Directory -Force (Join-Path $Output 'tesseract\tessdata')
+    Copy-Item $tess (Split-Path $tessOut)
+    Copy-Item (Join-Path $tessDir '*.dll') (Split-Path $tessOut)
+    $eng = Join-Path $tessDir 'tessdata\eng.traineddata'
+    if (-not (Test-Path $eng)) { throw "$eng is missing: install Tesseract with English data" }
+    Copy-Item $eng $tessOut
+    @"
+
+- Tesseract OCR (tesseract folder, reads picture subtitles as text):
+  Apache-2.0. https://github.com/tesseract-ocr/tesseract
+  With Leptonica (BSD-2-Clause) and the image libraries it ships with.
+  Copied from $tessDir
+"@ | Add-Content (Join-Path $Output 'THIRD-PARTY.txt') -Encoding utf8
+    Write-Host "Tesseract: $tessDir"
+} else {
+    Write-Host 'Tesseract not found: picture subtitles will be burned in (winget install UB-Mannheim.TesseractOCR).'
+}
 
 $size = (Get-ChildItem $Output -Recurse -File | Measure-Object Length -Sum).Sum
 $files = (Get-ChildItem $Output -Recurse -File).Count

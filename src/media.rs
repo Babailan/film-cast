@@ -288,7 +288,11 @@ impl std::fmt::Display for MediaInfo {
                 if s.text {
                     ""
                 } else if crate::subtitles::can_burn(s) {
-                    "  [image: burned in, converts the video]"
+                    if crate::subtitles::can_read(s) {
+                        "  [image: read as text (OCR), or burned in with --burn-subs]"
+                    } else {
+                        "  [image: burned in, converts the video]"
+                    }
                 } else {
                     "  [image: not supported]"
                 }

@@ -18,7 +18,7 @@ export const app = $state({
   /** path → data URL | null (no frame) */
   thumbs: {},
   selected: saved.selected ?? null,
-  /** path → { audio, subtitle } picked by the user. */
+  /** path → { audio, subtitle, burn } picked by the user. */
   choices: saved.choices ?? {},
   options: { forceTranscode: false, noHevc: false, ...(saved.options ?? {}) },
   /** StatusDto from the controller. */
@@ -149,6 +149,8 @@ export function choice(path) {
   return {
     audio: c.audio ?? m?.default_audio ?? 0,
     subtitle: c.subtitle ?? m?.default_subtitle ?? "off",
+    /** Draw a picture subtitle track into the picture instead of reading it as text. */
+    burn: c.burn ?? false,
   };
 }
 
@@ -165,7 +167,14 @@ export async function setAudio(path, index) {
 export async function setSubtitle(path, key) {
   app.choices[path] = { ...choice(path), subtitle: key };
   persist();
-  if (isPlaying(path)) await call("set_subtitle", { key });
+  if (isPlaying(path)) await call("set_subtitle", { key, burn: choice(path).burn });
+}
+
+/** Burn the picture subtitle track into the picture (or read it as text). */
+export async function setBurn(path, burn) {
+  app.choices[path] = { ...choice(path), burn };
+  persist();
+  if (isPlaying(path)) await call("set_subtitle", { key: choice(path).subtitle, burn });
 }
 
 export async function castFile(path) {
@@ -181,6 +190,7 @@ export async function castFile(path) {
     path,
     audio: c.audio,
     subtitle: c.subtitle,
+    burnSubtitles: c.burn,
     forceTranscode: app.options.forceTranscode,
     noHevc: app.options.noHevc,
   });
@@ -193,6 +203,7 @@ export async function planFor(path) {
       deviceId: app.deviceId,
       audio: choice(path).audio,
       subtitle: choice(path).subtitle,
+      burnSubtitles: choice(path).burn,
       forceTranscode: app.options.forceTranscode,
       noHevc: app.options.noHevc,
     });

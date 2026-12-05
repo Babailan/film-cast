@@ -2,20 +2,32 @@
 //! must be transcoded. Rules follow Google's published Cast media support.
 
 use crate::discovery::DeviceCaps;
-use crate::media::{AudioCodec, MediaInfo, VideoCodec};
+use crate::media::{AudioCodec, MediaInfo, VideoCodec, VideoStream};
 use crate::subtitles::{self, SubtitleChoice};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoAction {
     /// Remux only.
     Copy(VideoCodec),
-    /// Decode and encode to H.264 (8-bit, High profile).
-    TranscodeH264 {
+    /// Decode and encode again.
+    Transcode {
+        codec: Encode,
         width: u32,
         height: u32,
         kbps: u32,
         deinterlace: bool,
     },
+}
+
+/// What a transcode encodes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encode {
+    /// 8-bit H.264, High profile: every Cast device plays it.
+    H264,
+    /// 10-bit HEVC (Main 10), keeping the source's colour (HDR10 stays
+    /// HDR10). Used to burn subtitles into video the device could have
+    /// played untouched, so the picture keeps its depth and HDR.
+    Hevc10,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +45,9 @@ pub struct StreamPlan {
     /// Image subtitle track (index into `MediaInfo::subtitles`) drawn into
     /// the picture. Forces a video transcode.
     pub burn: Option<usize>,
+    /// Image subtitle track shown as text read by OCR (the video is not
+    /// touched for it).
+    pub ocr: Option<usize>,
     /// Why anything is converted (empty when everything is copied).
     pub reasons: Vec<String>,
 }
@@ -43,20 +58,40 @@ pub struct Prefs {
     pub no_hevc: bool,
     pub audio_index: Option<usize>,
     pub subtitle: crate::subtitles::SubtitleChoice,
+    /// Show an image subtitle track by drawing it into the picture (exact
+    /// look, converts the video) instead of reading it as text.
+    pub burn_subtitles: bool,
+}
+
+/// Does `v` carry HDR (PQ or HLG transfer)?
+pub fn is_hdr(v: &VideoStream) -> bool {
+    ["bt2100-pq", "bt2100-hlg", "smpte2084", "arib-std-b67", "mastering-display-info"]
+        .iter()
+        .any(|k| v.caps.contains(k))
 }
 
 pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
+    plan_with(media, caps, prefs, crate::ocr::available())
+}
+
+/// [`plan`], given whether OCR (Tesseract) is available.
+pub fn plan_with(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs, ocr: bool) -> StreamPlan {
     let mut reasons = Vec::new();
     // The Default Media Receiver only renders text tracks: an image track
-    // reaches the TV only drawn into the picture.
-    let burn = match prefs.subtitle {
-        SubtitleChoice::Embedded(i)
-            if media.video.is_some() && media.subtitles.get(i).is_some_and(subtitles::can_burn) =>
-        {
-            Some(i)
-        }
+    // reaches the TV read as text (OCR), or drawn into the picture when
+    // asked for or when it cannot be read.
+    let image = match prefs.subtitle {
+        SubtitleChoice::Embedded(i) if media.subtitles.get(i).is_some_and(|s| !s.text) => Some(i),
         _ => None,
     };
+    let readable = image.is_some_and(|i| ocr && subtitles::can_read(&media.subtitles[i]));
+    let burn = image.filter(|&i| {
+        media.video.is_some()
+            && subtitles::can_burn(&media.subtitles[i])
+            && (prefs.burn_subtitles || !readable)
+    });
+    let ocr_track = image.filter(|_| burn.is_none() && readable);
+    let hevc10 = caps.hevc && caps.hevc_10bit && !prefs.no_hevc;
 
     let video = media.video.as_ref().map(|v| {
         let mut why = Vec::new();
@@ -64,8 +99,13 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
             why.push("transcoding forced".to_string());
         }
         if let Some(i) = burn {
+            let how = match (hevc10, is_hdr(v)) {
+                (true, true) => "HEVC 10-bit HDR",
+                (true, false) => "HEVC 10-bit",
+                (false, _) => "H.264",
+            };
             why.push(format!(
-                "{} subtitles are drawn into the picture",
+                "{} subtitles drawn into the picture ({how})",
                 media.subtitles[i].format
             ));
         }
@@ -106,11 +146,18 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
             // Keep the source resolution; scale down only past what the
             // device can display.
             let (w, h) = fit(v.width, v.height, caps.max_height);
+            let codec = if burn.is_some() && hevc10 {
+                Encode::Hevc10
+            } else {
+                Encode::H264
+            };
             let kbps = transcode_kbps(w, h, v.fps, media.avg_kbps());
-            VideoAction::TranscodeH264 {
+            VideoAction::Transcode {
+                codec,
                 width: w,
                 height: h,
-                kbps,
+                // HEVC needs about 2/3 of H.264's bitrate for the same picture.
+                kbps: if codec == Encode::Hevc10 { (kbps * 2 / 3).max(2_000) } else { kbps },
                 deinterlace: v.interlaced,
             }
         }
@@ -141,6 +188,7 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
         audio,
         audio_index,
         burn,
+        ocr: ocr_track,
         reasons,
     }
 }
@@ -172,13 +220,18 @@ impl std::fmt::Display for StreamPlan {
         let v = match &self.video {
             None => "none".to_string(),
             Some(VideoAction::Copy(c)) => format!("copy {c:?}"),
-            Some(VideoAction::TranscodeH264 {
+            Some(VideoAction::Transcode {
+                codec,
                 width,
                 height,
                 kbps,
                 ..
             }) => {
-                format!("H.264 {width}x{height} @ {kbps} kbit/s")
+                let c = match codec {
+                    Encode::H264 => "H.264",
+                    Encode::Hevc10 => "HEVC 10-bit",
+                };
+                format!("{c} {width}x{height} @ {kbps} kbit/s")
             }
         };
         let a = match &self.audio {
@@ -194,6 +247,9 @@ impl std::fmt::Display for StreamPlan {
         write!(f, "video: {v}, audio: {a}")?;
         if let Some(i) = self.burn {
             write!(f, ", subtitle #{i} burned in")?;
+        }
+        if let Some(i) = self.ocr {
+            write!(f, ", subtitle #{i} read as text (OCR)")?;
         }
         if !self.reasons.is_empty() {
             write!(f, " — {}", self.reasons.join("; "))?;
@@ -243,26 +299,43 @@ mod tests {
     }
 
     #[test]
-    fn image_subtitles_force_a_transcode() {
+    fn image_subtitles_are_read_as_text_or_burned_in() {
         let m = media(VideoCodec::Hevc, 10, 2160, AudioCodec::Aac);
-        let prefs = |subtitle| Prefs {
+        let prefs = |subtitle, burn_subtitles| Prefs {
             subtitle,
+            burn_subtitles,
             ..Default::default()
         };
-        let p = plan(&m, GTV, &prefs(SubtitleChoice::Embedded(0)));
-        assert_eq!(p.burn, Some(0));
+        let pgs = SubtitleChoice::Embedded(0);
+
+        // Default: read as text, the video stays a copy.
+        let p = plan_with(&m, GTV, &prefs(pgs, false), true);
+        assert_eq!((p.burn, p.ocr), (None, Some(0)));
+        assert_eq!(p.video, Some(VideoAction::Copy(VideoCodec::Hevc)));
+
+        // Burn-in asked for: 10-bit HEVC on a device that plays it.
+        let p = plan_with(&m, GTV, &prefs(pgs, true), true);
+        assert_eq!((p.burn, p.ocr), (Some(0), None));
         assert!(matches!(
             p.video,
-            Some(VideoAction::TranscodeH264 { height: 2160, .. })
+            Some(VideoAction::Transcode { codec: Encode::Hevc10, height: 2160, .. })
         ));
+        // ...and H.264 on one that does not.
+        let p = plan_with(&m, OLD, &prefs(pgs, true), true);
+        assert!(matches!(p.video, Some(VideoAction::Transcode { codec: Encode::H264, .. })));
+
+        // Without OCR the track is burned in anyway.
+        let p = plan_with(&m, GTV, &prefs(pgs, false), false);
+        assert_eq!((p.burn, p.ocr), (Some(0), None));
+
         // Text tracks, no subtitles and image formats with no overlay keep the copy.
         for choice in [
             SubtitleChoice::Embedded(1),
             SubtitleChoice::Embedded(2),
             SubtitleChoice::Off,
         ] {
-            let p = plan(&m, GTV, &prefs(choice));
-            assert_eq!(p.burn, None);
+            let p = plan_with(&m, GTV, &prefs(choice, true), true);
+            assert_eq!((p.burn, p.ocr), (None, None));
             assert_eq!(p.video, Some(VideoAction::Copy(VideoCodec::Hevc)));
         }
     }
@@ -277,7 +350,7 @@ mod tests {
         );
         assert!(matches!(
             p.video,
-            Some(VideoAction::TranscodeH264 {
+            Some(VideoAction::Transcode {
                 width: 3840,
                 height: 2160,
                 ..
@@ -326,7 +399,7 @@ mod tests {
         );
         assert!(matches!(
             p.video,
-            Some(VideoAction::TranscodeH264 {
+            Some(VideoAction::Transcode {
                 height: 1080,
                 width: 1920,
                 ..
@@ -342,6 +415,6 @@ mod tests {
             GTV,
             &Prefs::default(),
         );
-        assert!(matches!(p.video, Some(VideoAction::TranscodeH264 { .. })));
+        assert!(matches!(p.video, Some(VideoAction::Transcode { .. })));
     }
 }

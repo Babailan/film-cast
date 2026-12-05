@@ -26,7 +26,8 @@ use gstreamer::prelude::*;
 use gstreamer_pbutils as pbutils;
 
 use crate::media::{MediaInfo, VideoCodec, is_subtitle_caps};
-use crate::plan::{AudioAction, StreamPlan, VideoAction};
+use crate::plan::{AudioAction, Encode, StreamPlan, VideoAction};
+use crate::subimage::{PgsDecoder, VobSubDecoder};
 use crate::subtitles::TextKind;
 use crate::textstream::{self, TextStreams, TextTrack};
 use crate::vod::MemTrack;
@@ -262,8 +263,9 @@ impl Session {
             .map(|v| v.fps)
             .filter(|f| *f > 1.0)
             .unwrap_or(24.0);
+        let video_height = media.video.as_ref().map(|v| v.height as usize).unwrap_or(576);
         let burn = match (plan.burn, &plan.video) {
-            (Some(i), Some(VideoAction::TranscodeH264 { .. })) => {
+            (Some(i), Some(VideoAction::Transcode { .. })) => {
                 Some(Burn::new(&pipeline, media, i)?)
             }
             _ => None,
@@ -305,7 +307,7 @@ impl Session {
                 track_progress(pad, &text);
                 let sub_index = subtitle_index(pad, &ids, &mut links);
                 if let Some(i) = sub_index {
-                    collect_subtitles(pad, &text, i);
+                    collect_subtitles(pad, &text, i, video_height);
                 }
                 if let Err(e) = on_pad(
                     &pipeline,
@@ -337,7 +339,7 @@ impl Session {
             // Copied video has to start at a keyframe. A transcode can start
             // at the exact time: decoding from the keyframe before it is
             // quick, encoding frames nobody watches is not.
-            let flags = if vod && matches!(plan.video, Some(VideoAction::TranscodeH264 { .. })) {
+            let flags = if vod && matches!(plan.video, Some(VideoAction::Transcode { .. })) {
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
             } else {
                 gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE
@@ -544,7 +546,8 @@ impl Session {
 
         if self.vsink.is_some() {
             let fallback = match &self.plan.video {
-                Some(VideoAction::Copy(VideoCodec::Hevc)) => "hvc1.2.4.L153.B0",
+                Some(VideoAction::Copy(VideoCodec::Hevc))
+                | Some(VideoAction::Transcode { codec: Encode::Hevc10, .. }) => "hvc1.2.4.L153.B0",
                 _ => "avc1.640028",
             };
             codecs.push(codec(&vcaps, fallback));
@@ -755,12 +758,19 @@ fn on_pad(
                 &[make("h264parse")?, make("h264timestamper")?, queue()?],
                 &sinkpad,
             ),
-            VideoAction::TranscodeH264 {
+            VideoAction::Transcode {
+                codec,
                 width,
                 height,
                 kbps,
                 deinterlace,
             } => {
+                // The encoder decides the raw format: 8-bit NV12 for H.264,
+                // 10-bit (P010, or I420_10LE for x265) for HEVC Main 10. The
+                // source's colorimetry (PQ / BT.2020) and HDR10 metadata in
+                // the caps pass through to the encoder, which writes them
+                // into the stream.
+                let (encoder, format) = video_encoder(*codec, *kbps, fps, *height)?;
                 let mut tail = Vec::new();
                 if *deinterlace {
                     tail.push(make("deinterlace")?);
@@ -768,14 +778,22 @@ fn on_pad(
                 tail.push(make("videoconvert")?);
                 tail.push(make("videoscale")?);
                 tail.push(capsfilter(&format!(
-                    "video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1"
+                    "video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
                 ))?);
-                let encode = vec![
-                    h264_encoder(*kbps, fps, *height)?,
-                    capsfilter("video/x-h264,profile=high")?,
-                    make("h264parse")?,
-                    queue()?,
-                ];
+                let encode = match codec {
+                    Encode::H264 => vec![
+                        encoder,
+                        capsfilter("video/x-h264,profile=high")?,
+                        make("h264parse")?,
+                        queue()?,
+                    ],
+                    Encode::Hevc10 => vec![
+                        encoder,
+                        capsfilter("video/x-h265,profile=main-10")?,
+                        make("h265parse")?,
+                        queue()?,
+                    ],
+                };
                 match burn {
                     None => {
                         tail.extend(encode);
@@ -884,13 +902,17 @@ fn subtitle_index(pad: &gst::Pad, ids: &[Option<String>], links: &mut LinkState)
 /// If embedded subtitle track `index` is being streamed as text, copy the
 /// samples of `pad` (as WebVTT text) into the matching text track. The pad
 /// itself is still linked to a fakesink by `on_pad`.
-fn collect_subtitles(pad: &gst::Pad, text: &Arc<TextStreams>, index: usize) {
+fn collect_subtitles(pad: &gst::Pad, text: &Arc<TextStreams>, index: usize, video_height: usize) {
     let Some(track) = text.track_for_embedded(index) else {
         return;
     };
     let caps = stream_caps(pad);
     let st = caps.structure(0);
     let name = st.map(|s| s.name().to_string()).unwrap_or_default();
+    if name.starts_with("subpicture/") {
+        read_images(pad, text, track, &name, video_height);
+        return;
+    }
     let kind = TextKind::from_caps(&name, st);
     let text = text.clone();
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -912,6 +934,72 @@ fn collect_subtitles(pad: &gst::Pad, text: &Arc<TextStreams>, index: usize) {
         }
         gst::PadProbeReturn::Ok
     });
+}
+
+/// Decode the image subtitles on `pad` (PGS or VobSub) and hand each one to
+/// the track's OCR worker, as the demuxer delivers them.
+fn read_images(pad: &gst::Pad, text: &Arc<TextStreams>, track: usize, caps: &str, video_height: usize) {
+    enum Decoder {
+        Pgs(PgsDecoder),
+        VobSub(VobSubDecoder),
+    }
+    let decoder = match caps {
+        "subpicture/x-pgs" => Decoder::Pgs(PgsDecoder::default()),
+        "subpicture/x-dvd" => Decoder::VobSub(VobSubDecoder::new(video_height)),
+        other => {
+            tracing::warn!("cannot read {other} subtitles as text");
+            return;
+        }
+    };
+    tracing::info!("reading subtitle track {track} ({caps}) as text");
+    let decoder = Mutex::new(decoder);
+    let text = text.clone();
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(buf)) => {
+                    let (Some(pts), Ok(map)) = (buf.pts(), buf.map_readable()) else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    let pts = pts.seconds_f64();
+                    tracing::debug!(
+                        "subtitle image track {track} at {pts:.3}s: {} bytes, starts {:02x?}",
+                        map.len(),
+                        &map[..map.len().min(8)]
+                    );
+                    let events = match &mut *decoder.lock().unwrap() {
+                        Decoder::Pgs(d) => d.decode(map.as_slice(), pts).into_iter().collect(),
+                        Decoder::VobSub(d) => d.decode(map.as_slice(), pts),
+                    };
+                    for e in events {
+                        text.push_image_event(track, e);
+                    }
+                }
+                Some(gst::PadProbeData::Event(ev)) => match ev.view() {
+                    gst::EventView::Eos(_) => text.finish_image_track(track),
+                    // The DVD palette (Matroska's .idx palette).
+                    gst::EventView::CustomDownstream(c) => {
+                        if let Some(s) = c.structure()
+                            && s.get::<&str>("event").ok() == Some("dvd-spu-clut-change")
+                            && let Decoder::VobSub(d) = &mut *decoder.lock().unwrap()
+                        {
+                            let clut: Vec<u32> = (0..16)
+                                .filter_map(|i| s.get::<i32>(format!("clut{i:02}").as_str()).ok())
+                                .map(|v| v as u32)
+                                .collect();
+                            if clut.len() == 16 {
+                                d.set_clut(&clut);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
 }
 
 /// Drop buffers on `pad` until the seek's flush passes, and record the start
@@ -1013,44 +1101,62 @@ fn capsfilter(caps: &str) -> Result<gst::Element> {
     Ok(f)
 }
 
-/// H.264 encoder: GPU first (NVIDIA, AMD, Intel), then x264. Keyframes every
-/// 2 s so segments can be cut on time. `FILM_CAST_ENCODER=x264enc` (or any
-/// factory name) overrides the choice.
-fn h264_encoder(kbps: u32, fps: f64, height: u32) -> Result<gst::Element> {
+/// Video encoder for `codec` and the raw format it takes: GPU first
+/// (NVIDIA, AMD, Intel), then x264/x265. Keyframes every 2 s so segments can
+/// be cut on time. `FILM_CAST_ENCODER=x264enc` (or any factory name)
+/// overrides the choice.
+fn video_encoder(codec: Encode, kbps: u32, fps: f64, height: u32) -> Result<(gst::Element, &'static str)> {
     let gop = ((fps * 2.0).round() as u32).max(1).to_string();
     let kbps = kbps.to_string();
     let forced = std::env::var("FILM_CAST_ENCODER").ok();
-    let order: Vec<&str> = match forced.as_deref() {
-        Some(f) => vec![f],
-        None => vec!["nvh264enc", "amfh264enc", "qsvh264enc", "x264enc"],
+    let order: Vec<&str> = match (forced.as_deref(), codec) {
+        (Some(f), _) => vec![f],
+        (None, Encode::H264) => vec!["nvh264enc", "amfh264enc", "qsvh264enc", "x264enc"],
+        (None, Encode::Hevc10) => vec!["nvh265enc", "amfh265enc", "qsvh265enc", "x265enc"],
     };
     for factory in order {
         let Ok(enc) = gst::ElementFactory::make(factory).build() else {
             continue;
         };
         try_set(&enc, "bitrate", &kbps);
-        match factory {
-            "x264enc" => {
+        // Full-resolution 4K on the CPU needs a faster preset to keep up.
+        let preset = if height > 1440 { "superfast" } else { "veryfast" };
+        let format = match (factory, codec) {
+            ("x264enc", _) => {
                 try_set(&enc, "key-int-max", &gop);
-                // Full-resolution 4K on the CPU needs a faster preset to keep up.
-                let preset = if height > 1440 {
-                    "superfast"
-                } else {
-                    "veryfast"
-                };
                 try_set(&enc, "speed-preset", preset);
+                "NV12"
             }
-            _ => {
-                try_set(&enc, "gop-size", &gop);
-                try_set(&enc, "rc-mode", "vbr");
-                try_set(&enc, "preset", "p5");
-                try_set(&enc, "usage", "transcoding");
+            ("x265enc", _) => {
+                try_set(&enc, "key-int-max", &gop);
+                try_set(&enc, "speed-preset", preset);
+                // HDR10 metadata in every keyframe's headers.
+                try_set(&enc, "option-string", "repeat-headers=1:hdr10=1");
+                "I420_10LE"
             }
-        }
+            (_, Encode::H264) => {
+                gpu_settings(&enc, &gop);
+                "NV12"
+            }
+            (_, Encode::Hevc10) => {
+                gpu_settings(&enc, &gop);
+                "P010_10LE"
+            }
+        };
         tracing::info!("video encoder: {factory}");
-        return Ok(enc);
+        return Ok((enc, format));
     }
-    bail!("no H.264 encoder found (need x264enc from gst-plugins-ugly)")
+    match codec {
+        Encode::H264 => bail!("no H.264 encoder found (need x264enc from gst-plugins-ugly)"),
+        Encode::Hevc10 => bail!("no HEVC encoder found (need an NVIDIA, AMD or Intel GPU, or x265enc)"),
+    }
+}
+
+fn gpu_settings(enc: &gst::Element, gop: &str) {
+    try_set(enc, "gop-size", gop);
+    try_set(enc, "rc-mode", "vbr");
+    try_set(enc, "preset", "p5");
+    try_set(enc, "usage", "transcoding");
 }
 
 /// Set a property from its string form if the element has it and the value
@@ -1198,7 +1304,7 @@ pub(crate) fn playlist_secs(path: &Path) -> f64 {
 fn estimate_kbps(media: &MediaInfo, plan: &StreamPlan) -> u32 {
     let video = match &plan.video {
         Some(VideoAction::Copy(_)) => media.avg_kbps().unwrap_or(20_000),
-        Some(VideoAction::TranscodeH264 { kbps, .. }) => *kbps,
+        Some(VideoAction::Transcode { kbps, .. }) => *kbps,
         None => 0,
     };
     let audio = match &plan.audio {

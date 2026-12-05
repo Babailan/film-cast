@@ -399,32 +399,38 @@ fn ass_to_vtt(raw: &str) -> String {
 pub struct SubtitleOption {
     pub choice: SubtitleChoice,
     pub label: String,
-    /// False for image formats that cannot be drawn in (listed only).
+    /// False for image formats that can be neither read nor drawn in.
     pub available: bool,
+    /// A picture track (PGS, VobSub, DVB).
+    pub image: bool,
+    /// Can be shown as text: a text track, or a picture track OCR can read
+    /// on this PC. A picture track that cannot is burned in.
+    pub readable: bool,
 }
 
 /// Everything a user can pick for `media`: Off, the sidecar file if any,
 /// then every embedded track.
 pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
-    let mut out = vec![SubtitleOption {
-        choice: SubtitleChoice::Off,
-        label: "Off".into(),
+    let plain = |choice, label: String| SubtitleOption {
+        choice,
+        label,
         available: true,
-    }];
+        image: false,
+        readable: true,
+    };
+    let mut out = vec![plain(SubtitleChoice::Off, "Off".into())];
     if let Some(p) = find_sidecar(&media.path) {
-        out.push(SubtitleOption {
-            choice: SubtitleChoice::External,
-            label: format!(
-                "File: {}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            available: true,
-        });
+        out.push(plain(
+            SubtitleChoice::External,
+            format!("File: {}", p.file_name().unwrap_or_default().to_string_lossy()),
+        ));
     }
+    let ocr = crate::ocr::available();
     for (i, s) in media.subtitles.iter().enumerate() {
+        let readable = s.text || (ocr && can_read(s));
         out.push(SubtitleOption {
             choice: SubtitleChoice::Embedded(i),
-            label: if s.text {
+            label: if readable {
                 s.label()
             } else if can_burn(s) {
                 // Drawn into the picture, which means converting the video.
@@ -432,7 +438,9 @@ pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
             } else {
                 format!("{} — image, not supported", s.label())
             },
-            available: s.text || can_burn(s),
+            available: readable || can_burn(s),
+            image: !s.text,
+            readable,
         });
     }
     out
@@ -444,7 +452,12 @@ pub fn can_burn(s: &SubtitleStream) -> bool {
     !s.text && matches!(s.format.as_str(), "PGS" | "VobSub" | "DVB")
 }
 
-/// Is embedded track `index` an image track (shown by burning it in)?
+/// Image formats that can be read as text (OCR): PGS and VobSub.
+pub fn can_read(s: &SubtitleStream) -> bool {
+    !s.text && matches!(s.format.as_str(), "PGS" | "VobSub")
+}
+
+/// Is embedded track `index` an image track (read by OCR or burned in)?
 pub fn is_image(media: &MediaInfo, index: usize) -> bool {
     media.subtitles.get(index).is_some_and(|s| !s.text)
 }
