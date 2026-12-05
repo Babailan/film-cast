@@ -59,6 +59,8 @@ Set-StrictMode -Version Latest
 #   convert-sample)
 #   decoders besides FFmpeg                     dav1d vpx opus vorbis flac
 #                                               mpg123 d3d11 d3d12
+#   dvdspu (PGS/VobSub burn-in)                 dvdspu
+#   dvbsuboverlay (DVB burn-in)                 dvbsuboverlay
 $Plugins = @(
     'coreelements', 'playback', 'typefindfunctions',
     'videoparsersbad', 'audioparsers', 'codectimestamper',
@@ -67,7 +69,8 @@ $Plugins = @(
     'nvcodec', 'amfcodec', 'qsv', 'x264', 'libav', 'voaacenc', 'fdkaac',
     'matroska', 'isomp4', 'mpegtsdemux', 'mpegpsdemux', 'avi', 'asf', 'flv',
     'ogg', 'id3demux', 'apetag', 'wavparse', 'subparse', 'app',
-    'dav1d', 'vpx', 'opus', 'vorbis', 'flac', 'mpg123', 'd3d11', 'd3d12'
+    'dav1d', 'vpx', 'opus', 'vorbis', 'flac', 'mpg123', 'd3d11', 'd3d12',
+    'dvdspu', 'dvbsuboverlay'
 )
 # Visual C++ runtime DLLs: copied next to the programs from System32.
 $VcRuntime = '^(vcruntime140(_1)?|msvcp140(_\d|_atomic_wait|_codecvt_ids)?|concrt140)\.dll$'
