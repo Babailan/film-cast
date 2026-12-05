@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::media::{MediaInfo, is_subtitle_caps};
+use crate::media::{MediaInfo, SubtitleStream, is_subtitle_caps};
 
 #[derive(Debug, Clone)]
 pub struct Cue {
@@ -399,7 +399,7 @@ fn ass_to_vtt(raw: &str) -> String {
 pub struct SubtitleOption {
     pub choice: SubtitleChoice,
     pub label: String,
-    /// False for image subtitles (listed, but cannot be shown yet).
+    /// False for image formats that cannot be drawn in (listed only).
     pub available: bool,
 }
 
@@ -426,21 +426,48 @@ pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
             choice: SubtitleChoice::Embedded(i),
             label: if s.text {
                 s.label()
+            } else if can_burn(s) {
+                // Drawn into the picture, which means converting the video.
+                format!("{} — burned in", s.label())
             } else {
-                format!("{} — image, not supported yet", s.label())
+                format!("{} — image, not supported", s.label())
             },
-            available: s.text,
+            available: s.text || can_burn(s),
         });
     }
     out
 }
 
-/// Fail early with a clear message for image-based tracks.
+/// Image formats that can be drawn into the picture: `dvdspu` takes PGS and
+/// VobSub, `dvbsuboverlay` DVB.
+pub fn can_burn(s: &SubtitleStream) -> bool {
+    !s.text && matches!(s.format.as_str(), "PGS" | "VobSub" | "DVB")
+}
+
+/// Is embedded track `index` an image track (shown by burning it in)?
+pub fn is_image(media: &MediaInfo, index: usize) -> bool {
+    media.subtitles.get(index).is_some_and(|s| !s.text)
+}
+
+/// Fail early for a track that is missing or cannot be shown at all.
+pub fn ensure_showable(media: &MediaInfo, index: usize) -> Result<()> {
+    match media.subtitles.get(index) {
+        None => bail!("the file has no subtitle track #{index}"),
+        Some(s) if !s.text && !can_burn(s) => bail!(
+            "subtitle track #{index} ({}) is an image format that cannot be shown",
+            s.label()
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Fail early with a clear message for image-based tracks, which cannot be
+/// exported as WebVTT.
 pub fn ensure_text(media: &MediaInfo, index: usize) -> Result<()> {
     match media.subtitles.get(index) {
         None => bail!("the file has no subtitle track #{index}"),
         Some(s) if !s.text => bail!(
-            "subtitle track #{index} ({}) is an image format; only text subtitles can be shown for now",
+            "subtitle track #{index} ({}) is an image format; only text subtitles can be exported",
             s.label()
         ),
         Some(_) => Ok(()),

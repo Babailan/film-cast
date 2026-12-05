@@ -25,9 +25,10 @@
 
   let plan = $state(null);
   $effect(() => {
-    // Re-plan when the file, TV, audio track or options change.
+    // Re-plan when the file, TV, audio or subtitle track (an image track is
+    // burned in) or options change.
     const p = path;
-    void app.deviceId, picked?.audio, app.options.forceTranscode, app.options.noHevc;
+    void app.deviceId, picked?.audio, picked?.subtitle, app.options.forceTranscode, app.options.noHevc;
     plan = null;
     if (p && m && !m.error) planFor(p).then((r) => p === app.selected && (plan = r));
   });

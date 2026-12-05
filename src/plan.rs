@@ -3,6 +3,7 @@
 
 use crate::discovery::DeviceCaps;
 use crate::media::{AudioCodec, MediaInfo, VideoCodec};
+use crate::subtitles::{self, SubtitleChoice};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoAction {
@@ -29,6 +30,9 @@ pub struct StreamPlan {
     pub audio: Option<AudioAction>,
     /// Index into `MediaInfo::audio`.
     pub audio_index: usize,
+    /// Image subtitle track (index into `MediaInfo::subtitles`) drawn into
+    /// the picture. Forces a video transcode.
+    pub burn: Option<usize>,
     /// Why anything is converted (empty when everything is copied).
     pub reasons: Vec<String>,
 }
@@ -43,11 +47,27 @@ pub struct Prefs {
 
 pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
     let mut reasons = Vec::new();
+    // The Default Media Receiver only renders text tracks: an image track
+    // reaches the TV only drawn into the picture.
+    let burn = match prefs.subtitle {
+        SubtitleChoice::Embedded(i)
+            if media.video.is_some() && media.subtitles.get(i).is_some_and(subtitles::can_burn) =>
+        {
+            Some(i)
+        }
+        _ => None,
+    };
 
     let video = media.video.as_ref().map(|v| {
         let mut why = Vec::new();
         if prefs.force_transcode {
             why.push("transcoding forced".to_string());
+        }
+        if let Some(i) = burn {
+            why.push(format!(
+                "{} subtitles are drawn into the picture",
+                media.subtitles[i].format
+            ));
         }
         match &v.codec {
             VideoCodec::H264 if v.bit_depth > 8 => {
@@ -120,6 +140,7 @@ pub fn plan(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs) -> StreamPlan {
         video,
         audio,
         audio_index,
+        burn,
         reasons,
     }
 }
@@ -171,6 +192,9 @@ impl std::fmt::Display for StreamPlan {
             }
         };
         write!(f, "video: {v}, audio: {a}")?;
+        if let Some(i) = self.burn {
+            write!(f, ", subtitle #{i} burned in")?;
+        }
         if !self.reasons.is_empty() {
             write!(f, " — {}", self.reasons.join("; "))?;
         }
@@ -205,7 +229,41 @@ mod tests {
                 language: None,
                 caps: String::new(),
             }],
-            subtitles: vec![],
+            subtitles: ["PGS", "SRT", "XSUB"]
+                .into_iter()
+                .map(|f| crate::media::SubtitleStream {
+                    stream_id: None,
+                    format: f.into(),
+                    language: Some("eng".into()),
+                    title: None,
+                    text: f == "SRT",
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn image_subtitles_force_a_transcode() {
+        let m = media(VideoCodec::Hevc, 10, 2160, AudioCodec::Aac);
+        let prefs = |subtitle| Prefs {
+            subtitle,
+            ..Default::default()
+        };
+        let p = plan(&m, GTV, &prefs(SubtitleChoice::Embedded(0)));
+        assert_eq!(p.burn, Some(0));
+        assert!(matches!(
+            p.video,
+            Some(VideoAction::TranscodeH264 { height: 2160, .. })
+        ));
+        // Text tracks, no subtitles and image formats with no overlay keep the copy.
+        for choice in [
+            SubtitleChoice::Embedded(1),
+            SubtitleChoice::Embedded(2),
+            SubtitleChoice::Off,
+        ] {
+            let p = plan(&m, GTV, &prefs(choice));
+            assert_eq!(p.burn, None);
+            assert_eq!(p.video, Some(VideoAction::Copy(VideoCodec::Hevc)));
         }
     }
 

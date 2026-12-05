@@ -9,6 +9,8 @@
 //!                     │            xcode → queue → decodebin → audioconvert →     │→ hlscmafsink (a.m3u8)
 //!                     │                    audioresample → AAC encoder → ...     ┘
 //!                     ├─ subtitle #n → (cues collected for s{k}.m3u8) → fakesink
+//!                     ├─ image subtitle (if burned in) → queue → dvdspu|dvbsuboverlay,
+//!                     │      which sits between the video scaler and the encoder
 //!                     └─ everything else → fakesink
 //! ```
 
@@ -145,6 +147,46 @@ struct LinkState {
     subs_seen: usize,
 }
 
+/// The element that draws an image subtitle track into the picture, between
+/// the scaler and the encoder: `dvdspu` for PGS and VobSub, `dvbsuboverlay`
+/// for DVB.
+#[derive(Clone)]
+struct Burn {
+    /// Index into `MediaInfo::subtitles`.
+    index: usize,
+    overlay: gst::Element,
+    video_pad: &'static str,
+    subtitle_pad: &'static str,
+}
+
+impl Burn {
+    fn new(pipeline: &gst::Pipeline, media: &MediaInfo, index: usize) -> Result<Burn> {
+        let format = media
+            .subtitles
+            .get(index)
+            .map(|s| s.format.as_str())
+            .unwrap_or_default();
+        let (factory, video_pad, subtitle_pad) = match format {
+            "DVB" => ("dvbsuboverlay", "video_sink", "text_sink"),
+            _ => ("dvdspu", "video", "subpicture"),
+        };
+        let overlay = make(factory)?;
+        pipeline.add(&overlay)?;
+        Ok(Burn {
+            index,
+            overlay,
+            video_pad,
+            subtitle_pad,
+        })
+    }
+
+    fn pad(&self, name: &str) -> Result<gst::Pad> {
+        self.overlay
+            .static_pad(name)
+            .with_context(|| format!("{} has no {name} pad", self.overlay.name()))
+    }
+}
+
 impl Session {
     pub fn start(
         media: &MediaInfo,
@@ -220,6 +262,12 @@ impl Session {
             .map(|v| v.fps)
             .filter(|f| *f > 1.0)
             .unwrap_or(24.0);
+        let burn = match (plan.burn, &plan.video) {
+            (Some(i), Some(VideoAction::TranscodeH264 { .. })) => {
+                Some(Burn::new(&pipeline, media, i)?)
+            }
+            _ => None,
+        };
         let links = Arc::new(Mutex::new(LinkState::default()));
         let seeking = offset > 0.5;
         let actual_start = Arc::new(Mutex::new(if seeking { None } else { Some(0.0) }));
@@ -255,7 +303,10 @@ impl Session {
                 // Probes run after the seek gate, so they only see kept data.
                 pace(pad, pacer.clone());
                 track_progress(pad, &text);
-                collect_subtitles(pad, &text, &ids, &mut links);
+                let sub_index = subtitle_index(pad, &ids, &mut links);
+                if let Some(i) = sub_index {
+                    collect_subtitles(pad, &text, i);
+                }
                 if let Err(e) = on_pad(
                     &pipeline,
                     pad,
@@ -263,6 +314,8 @@ impl Session {
                     fps,
                     vsink.as_ref(),
                     asink.as_ref(),
+                    burn.as_ref(),
+                    sub_index,
                     &mut links,
                 ) {
                     tracing::error!("linking {} failed: {e:#}", pad.name());
@@ -660,6 +713,7 @@ fn cmaf_sink(
     Ok(sink)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_pad(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
@@ -667,6 +721,8 @@ fn on_pad(
     fps: f64,
     vsink: Option<&gst::Element>,
     asink: Option<&gst::Element>,
+    burn: Option<&Burn>,
+    sub_index: Option<usize>,
     links: &mut LinkState,
 ) -> Result<()> {
     let caps = stream_caps(pad);
@@ -714,13 +770,42 @@ fn on_pad(
                 tail.push(capsfilter(&format!(
                     "video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1"
                 ))?);
-                tail.push(h264_encoder(*kbps, fps, *height)?);
-                tail.push(capsfilter("video/x-h264,profile=high")?);
-                tail.push(make("h264parse")?);
-                tail.push(queue()?);
-                link_decoded(pipeline, pad, tail, &sinkpad)
+                let encode = vec![
+                    h264_encoder(*kbps, fps, *height)?,
+                    capsfilter("video/x-h264,profile=high")?,
+                    make("h264parse")?,
+                    queue()?,
+                ];
+                match burn {
+                    None => {
+                        tail.extend(encode);
+                        link_decoded(pipeline, pad, tail, &sinkpad)
+                    }
+                    // Subtitles are drawn at the output size: the overlay
+                    // scales them from their own canvas (1080p for Blu-ray
+                    // PGS) to the frame.
+                    Some(b) => {
+                        pipeline.add_many(&encode)?;
+                        gst::Element::link_many(&encode)?;
+                        encode.last().unwrap().static_pad("src").unwrap().link(&sinkpad)?;
+                        b.overlay.link(&encode[0])?;
+                        for e in &encode {
+                            e.sync_state_with_parent()?;
+                        }
+                        link_decoded(pipeline, pad, tail, &b.pad(b.video_pad)?)
+                    }
+                }
             }
         };
+    }
+
+    // The image subtitle track being burned in goes to the overlay.
+    if let (Some(b), Some(i)) = (burn, sub_index)
+        && i == b.index
+    {
+        tracing::info!("burning in subtitle track #{i} ({kind})");
+        let q = queue()?;
+        return link_chain(pipeline, pad, &[q], &b.pad(b.subtitle_pad)?);
     }
 
     if kind.starts_with("audio/") {
@@ -779,30 +864,33 @@ fn track_progress(pad: &gst::Pad, text: &Arc<TextStreams>) {
     });
 }
 
-/// If `pad` is an embedded subtitle stream that is being streamed, copy its
-/// samples (as WebVTT text) into the matching text track. The pad itself is
-/// still linked to a fakesink by `on_pad`.
-fn collect_subtitles(
-    pad: &gst::Pad,
-    text: &Arc<TextStreams>,
-    ids: &[Option<String>],
-    links: &mut LinkState,
-) {
+/// Which embedded subtitle track (index into `MediaInfo::subtitles`) `pad`
+/// carries, or `None` when it is not a subtitle stream. Matched by stream id,
+/// else by order.
+fn subtitle_index(pad: &gst::Pad, ids: &[Option<String>], links: &mut LinkState) -> Option<usize> {
     let caps = stream_caps(pad);
-    let st = caps.structure(0);
-    let name = st.map(|s| s.name().to_string()).unwrap_or_default();
+    let name = caps.structure(0).map(|s| s.name().to_string()).unwrap_or_default();
     if !is_subtitle_caps(&name) {
-        return;
+        return None;
     }
-    // Which embedded subtitle is this? Match by stream id, else by order.
     let id = pad.stream().and_then(|s| s.stream_id()).map(|s| s.to_string());
     let index = id
         .and_then(|id| ids.iter().position(|i| i.as_deref() == Some(&id)))
         .unwrap_or(links.subs_seen);
     links.subs_seen += 1;
+    Some(index)
+}
+
+/// If embedded subtitle track `index` is being streamed as text, copy the
+/// samples of `pad` (as WebVTT text) into the matching text track. The pad
+/// itself is still linked to a fakesink by `on_pad`.
+fn collect_subtitles(pad: &gst::Pad, text: &Arc<TextStreams>, index: usize) {
     let Some(track) = text.track_for_embedded(index) else {
         return;
     };
+    let caps = stream_caps(pad);
+    let st = caps.structure(0);
+    let name = st.map(|s| s.name().to_string()).unwrap_or_default();
     let kind = TextKind::from_caps(&name, st);
     let text = text.clone();
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {

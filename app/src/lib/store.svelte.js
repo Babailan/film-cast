@@ -192,6 +192,7 @@ export async function planFor(path) {
       path,
       deviceId: app.deviceId,
       audio: choice(path).audio,
+      subtitle: choice(path).subtitle,
       forceTranscode: app.options.forceTranscode,
       noHevc: app.options.noHevc,
     });

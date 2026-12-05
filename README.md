@@ -9,8 +9,9 @@ Google Cast built in, from Windows (Linux/macOS should work too).
 - **Full quality.** Video the TV can play is remuxed bit-for-bit; video that must be
   converted keeps its source resolution (GPU encoder: NVIDIA, AMD or Intel; x264 otherwise).
 - **Subtitles:** embedded text tracks (SRT, ASS/SSA, WebVTT, mov_text) and sidecar
-  `.srt` / `.vtt` files, switchable during playback. Image subtitles (PGS, VobSub) are
-  listed but not shown yet.
+  `.srt` / `.vtt` files, switchable during playback. Image subtitles (PGS, VobSub, DVB)
+  are burned into the picture, which converts the video to H.264 while they are on
+  (on a 4K file that needs a fast GPU encoder, and starting and skipping get slower).
 - **Seeking** anywhere, also with the TV's own remote, landing on the exact second;
   pause, volume, audio track switching.
 - **Desktop app and CLI.** A library of your videos with thumbnails, a TV picker,
@@ -135,7 +136,8 @@ If the TV rejects a copied HEVC stream, film-cast automatically retries with H.2
   `RUST_LOG=film_cast=debug` shows more on the console; `GST_DEBUG=3` gives GStreamer's
   own output instead of routing it to the log.
 - `FILM_CAST_STREAM=event` streams the older growing playlist instead of the full-length one.
-- `film-cast serve Movie.mkv` serves the stream the TV would get, for a browser player.
+- `film-cast serve Movie.mkv` serves the stream the TV would get, for a browser player
+  (`--subs N` burns in image track N, as `cast` would).
 - `FILM_CAST_ENCODER=x264enc` forces the CPU encoder if a GPU encoder misbehaves.
 - `film-cast test-stream Movie.mkv --keep out` converts without a TV and keeps
   the HLS output for inspection.

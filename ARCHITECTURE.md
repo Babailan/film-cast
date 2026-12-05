@@ -111,6 +111,15 @@ pulls the stream from there.
    set from the first segment's `tfdt`. Nothing is read in advance, every text track
    is in the stream, so switching is an `EDIT_TRACKS_INFO`, including from the TV's
    own menu. (`film-cast subs FILE N` still exports a whole track in one pass.)
+   The Default Media Receiver renders only text tracks, so an **image track** (PGS,
+   VobSub, DVB) is burned into the picture: picking one sets `StreamPlan::burn`, which
+   forces the H.264 transcode, and the track's pad feeds `dvdspu` (PGS, VobSub) or
+   `dvbsuboverlay` (DVB) placed between the scaler and the encoder. The overlay scales
+   the subtitle canvas (1080p for UHD Blu-ray PGS) to the output frame. Transcoded
+   runs seek `ACCURATE`, which still delivers the subtitle packet shown at the target,
+   so a cue that started before a seek is on screen right away. Switching to or from a
+   burned-in track restarts the stream at the current position, like an audio
+   switch; with no image track picked, the video is still copied.
 
 **Logging** (`src/logging.rs`): `tracing` to the console and to a daily file in
 `%LOCALAPPDATA%\film-cast\logs` (14 kept), written synchronously so nothing is lost on
@@ -149,7 +158,6 @@ receiver app IDs, private namespaces, names or assets are used. Differences:
 
 ## Roadmap
 
-- Burn-in for image subtitles (PGS/VobSub/DVB), e.g. with `dvdspu`; this forces a transcode.
 - Fall back to x264 automatically when a GPU encoder fails at run time.
 - E-AC-3/AC-3 passthrough for TVs and receivers that support it.
 - Probe-based device capability detection instead of model-name heuristics.

@@ -67,6 +67,9 @@ enum Command {
         /// Produce the raw chunks the VOD stream is cut from.
         #[arg(long)]
         vod: bool,
+        /// Subtitles, as for `cast`. An image track number burns it in.
+        #[arg(long, default_value = "off")]
+        subs: String,
     },
     /// Serve a file as the VOD stream the TV would get, without a TV (for
     /// testing with a browser player). Prints the master playlist URL; Enter stops.
@@ -77,6 +80,9 @@ enum Command {
         start: String,
         #[arg(long)]
         force_transcode: bool,
+        /// Subtitles, as for `cast`. An image track number burns it in.
+        #[arg(long, default_value = "off")]
+        subs: String,
         #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
         port: u16,
     },
@@ -93,7 +99,8 @@ enum Command {
         #[arg(short, long)]
         audio: Option<usize>,
         /// Subtitles: `auto` (a .srt/.vtt next to the video), `off`, `file`,
-        /// or an embedded track number (see `probe`).
+        /// or an embedded track number (see `probe`). An image track (PGS,
+        /// VobSub, DVB) is burned into the picture, which converts the video.
         #[arg(long, default_value = "auto")]
         subs: String,
         /// Always transcode video to H.264 and audio to AAC.
@@ -192,10 +199,13 @@ async fn run() -> Result<()> {
             audio,
             keep,
             vod,
+            subs,
         } => {
             film_cast::init()?;
             let start = parse_time(&start)?;
+            let subtitle = parse_subs(&subs)?;
             let media = film_cast::media::probe(&file)?;
+            check_subs(&media, subtitle)?;
             print!("{media}");
             let caps = discovery::DeviceCaps {
                 hevc: !no_hevc,
@@ -209,7 +219,7 @@ async fn run() -> Result<()> {
                     force_transcode,
                     no_hevc,
                     audio_index: audio,
-                    ..Default::default()
+                    subtitle,
                 },
             );
             println!("  plan: {plan}");
@@ -279,11 +289,14 @@ async fn run() -> Result<()> {
             file,
             start,
             force_transcode,
+            subs,
             port,
         } => {
             film_cast::init()?;
             let start = parse_time(&start)?;
+            let subtitle = parse_subs(&subs)?;
             let media = film_cast::media::probe(&file)?;
+            check_subs(&media, subtitle)?;
             let caps = discovery::DeviceCaps {
                 hevc: true,
                 hevc_10bit: true,
@@ -294,6 +307,7 @@ async fn run() -> Result<()> {
                 caps,
                 &Prefs {
                     force_transcode,
+                    subtitle,
                     ..Default::default()
                 },
             );
@@ -421,4 +435,12 @@ fn parse_subs(s: &str) -> Result<SubtitleChoice> {
             })?)
         }
     })
+}
+
+/// Fail early for a subtitle track that does not exist or cannot be shown.
+fn check_subs(media: &film_cast::media::MediaInfo, choice: SubtitleChoice) -> Result<()> {
+    if let SubtitleChoice::Embedded(i) = choice {
+        film_cast::subtitles::ensure_showable(media, i)?;
+    }
+    Ok(())
 }

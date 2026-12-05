@@ -65,11 +65,29 @@ struct Subs {
     tracks: Vec<TextTrack>,
     sources: Vec<SubtitleChoice>,
     active: Option<usize>,
+    /// Image track drawn into the picture instead (index into
+    /// `MediaInfo::subtitles`); `active` is then `None`.
+    burned: Option<usize>,
     /// Track id the device gave each rendition (new ids on every LOAD).
     device_ids: Vec<Option<i64>>,
 }
 
 impl Subs {
+    /// Show `choice`: a text rendition, or an image track burned in.
+    fn select(&mut self, media: &MediaInfo, choice: SubtitleChoice) -> Result<()> {
+        if let SubtitleChoice::Embedded(i) = choice {
+            subtitles::ensure_showable(media, i)?;
+            if subtitles::is_image(media, i) {
+                self.active = None;
+                self.burned = Some(i);
+                return Ok(());
+            }
+        }
+        self.active = self.resolve(choice)?;
+        self.burned = None;
+        Ok(())
+    }
+
     fn active_ids(&self) -> Vec<i64> {
         self.active
             .and_then(|k| self.device_ids.get(k).copied().flatten())
@@ -78,6 +96,9 @@ impl Subs {
     }
 
     fn choice(&self) -> SubtitleChoice {
+        if let Some(i) = self.burned {
+            return SubtitleChoice::Embedded(i);
+        }
         self.active
             .map(|k| self.sources[k])
             .unwrap_or(SubtitleChoice::Off)
@@ -146,10 +167,7 @@ fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice) -> Result<Subs> {
         });
         subs.sources.push(SubtitleChoice::Embedded(i));
     }
-    if let SubtitleChoice::Embedded(i) = choice {
-        subtitles::ensure_text(media, i)?;
-    }
-    subs.active = subs.resolve(choice)?;
+    subs.select(media, choice)?;
     Ok(subs)
 }
 
@@ -548,17 +566,37 @@ impl Controller {
     }
 
     /// Switch subtitles during playback. Every text track is already part
-    /// of the stream, so this only tells the TV which one to show.
+    /// of the stream, so switching between them only tells the TV which one
+    /// to show. Switching to or from an image track (burned into the
+    /// picture) restarts the stream at the current position.
     pub async fn set_subtitle(self: &Arc<Self>, choice: SubtitleChoice) -> Result<()> {
         let mut cur = self.current.lock().await;
         let Some(pb) = cur.as_mut() else {
             bail!("nothing is playing")
         };
         tracing::info!("subtitles: {choice:?}");
-        if let SubtitleChoice::Embedded(i) = choice {
-            subtitles::ensure_text(&pb.media, i)?;
+        let mut wanted = pb.subs.clone();
+        wanted.select(&pb.media, choice)?;
+        if wanted.burned.is_some() || pb.subs.burned.is_some() {
+            if wanted.burned == pb.subs.burned && pb.plan.burn == wanted.burned {
+                return Ok(());
+            }
+            let mut prefs = pb.prefs.clone();
+            prefs.subtitle = choice;
+            let plan = plan::plan(&pb.media, pb.device.caps(), &prefs);
+            let position = self.status.borrow().position;
+            tracing::info!("subtitles {choice:?} at {}: {plan}", crate::fmt_time(position));
+            // The restart (and its HEVC fallback) plays the new choice.
+            let old_subs = std::mem::replace(&mut pb.subs, wanted);
+            let old_prefs = std::mem::replace(&mut pb.prefs, prefs);
+            if let Err(e) = self.restart(pb, position, plan).await {
+                pb.subs = old_subs;
+                pb.prefs = old_prefs;
+                return Err(e);
+            }
+            return Ok(());
         }
-        let active = pb.subs.resolve(choice)?;
+        let active = wanted.active;
         let ids = match active {
             None => Vec::new(),
             Some(k) => {

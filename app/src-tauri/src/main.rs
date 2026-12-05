@@ -360,6 +360,7 @@ async fn plan_for(
     path: String,
     device_id: Option<String>,
     audio: Option<usize>,
+    subtitle: Option<String>,
     force_transcode: bool,
     no_hevc: bool,
 ) -> CmdResult<PlanDto> {
@@ -378,7 +379,11 @@ async fn plan_for(
         force_transcode,
         no_hevc,
         audio_index: audio,
-        subtitle: SubtitleChoice::Off,
+        // An image track is burned in, which converts the video.
+        subtitle: subtitle
+            .as_deref()
+            .map(parse_subtitle)
+            .unwrap_or(SubtitleChoice::Off),
     };
     let p = plan::plan(&media, caps, &prefs);
     let video = match &p.video {
