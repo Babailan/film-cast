@@ -16,20 +16,14 @@ path = "src/lib.rs"
 name = "film-cast"
 path = "src/bin/film-cast.rs"
 
-[[bin]]
-name = "film-cast-gui"
-path = "src/bin/film-cast-gui.rs"
-
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
-eframe = "0.38.0"
 gstreamer = "0.25.4"
 gstreamer-pbutils = { version = "0.25.4", features = ["v1_20"] }
 mdns-sd = "0.22.1"
 prost = "0.14.6"
-rfd = "0.18.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -38,6 +32,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace]
+members = [".", "app/src-tauri"]
 
 [profile.release]
 lto = "thin"

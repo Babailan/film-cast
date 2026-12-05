@@ -58,6 +58,9 @@ enum Command {
         force_transcode: bool,
         #[arg(long)]
         no_hevc: bool,
+        /// Audio track (index from `probe`).
+        #[arg(short, long)]
+        audio: Option<usize>,
         /// Keep the output directory instead of deleting it.
         #[arg(long)]
         keep: Option<PathBuf>,
@@ -178,6 +181,7 @@ async fn run() -> Result<()> {
             seconds,
             force_transcode,
             no_hevc,
+            audio,
             keep,
         } => {
             film_cast::init()?;
@@ -195,6 +199,7 @@ async fn run() -> Result<()> {
                 &Prefs {
                     force_transcode,
                     no_hevc,
+                    audio_index: audio,
                     ..Default::default()
                 },
             );

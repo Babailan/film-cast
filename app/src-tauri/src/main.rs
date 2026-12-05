@@ -1,0 +1,569 @@
+//! film-cast desktop app: a Tauri window around the film-cast library.
+//!
+//! The web front end (app/src, Svelte + daisyUI) only sends commands and
+//! receives status; discovery, conversion, the HTTP server and the Cast
+//! session all run here, in the same library the CLI uses.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod thumbnail;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use film_cast::controller::{AppStatus, Controller, is_video_file};
+use film_cast::discovery::{self, Device};
+use film_cast::media::{AudioCodec, MediaInfo, VideoCodec};
+use film_cast::plan::{self, AudioAction, Prefs, VideoAction};
+use film_cast::subtitles::{self, SubtitleChoice};
+use serde::Serialize;
+use tauri::{Emitter, Manager, State};
+
+/// Shared state behind every command.
+struct AppState {
+    /// None when GStreamer was not found (see `startup_error`).
+    ctl: Option<Arc<Controller>>,
+    startup_error: Option<String>,
+    devices: Mutex<Vec<Device>>,
+    probes: Mutex<HashMap<PathBuf, MediaInfo>>,
+    thumbs: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// One thumbnail decode at a time: 4K HEVC frames are expensive.
+    thumb_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppState {
+    fn ctl(&self) -> Result<Arc<Controller>, String> {
+        self.ctl
+            .clone()
+            .ok_or_else(|| self.startup_error.clone().unwrap_or_default())
+    }
+}
+
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+// ---------------------------------------------------------------- types sent to the UI
+
+#[derive(Serialize, Clone)]
+struct DeviceDto {
+    id: String,
+    name: String,
+    model: String,
+    address: String,
+    hevc: bool,
+    max_height: u32,
+}
+
+impl From<&Device> for DeviceDto {
+    fn from(d: &Device) -> Self {
+        let caps = d.caps();
+        DeviceDto {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            model: d.model.clone(),
+            address: d.socket_addr().to_string(),
+            hevc: caps.hevc,
+            max_height: caps.max_height,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct VideoDto {
+    codec: String,
+    width: u32,
+    height: u32,
+    fps: f64,
+    bit_depth: u32,
+    interlaced: bool,
+}
+
+#[derive(Serialize)]
+struct TrackDto {
+    index: usize,
+    label: String,
+}
+
+#[derive(Serialize)]
+struct SubtitleDto {
+    /// "off", "file" or "emb:N" (see `parse_subtitle`).
+    key: String,
+    label: String,
+    available: bool,
+}
+
+#[derive(Serialize)]
+struct MediaDto {
+    path: String,
+    title: String,
+    size_bytes: u64,
+    duration: Option<f64>,
+    video: Option<VideoDto>,
+    audio: Vec<TrackDto>,
+    subtitles: Vec<SubtitleDto>,
+    /// The subtitle shown when the user picks nothing ("file" or "off").
+    default_subtitle: String,
+}
+
+#[derive(Serialize)]
+struct PlanDto {
+    /// Video and audio both go to the TV untouched.
+    direct: bool,
+    /// The picture goes untouched (audio may still be converted).
+    video_direct: bool,
+    video: String,
+    audio: String,
+    reasons: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct StatusDto {
+    phase: String,
+    device: Option<String>,
+    file: Option<String>,
+    title: String,
+    plan: String,
+    position: f64,
+    duration: Option<f64>,
+    buffered_until: f64,
+    player_state: String,
+    volume: Option<f64>,
+    subtitle: String,
+    audio_index: usize,
+    message: String,
+    busy: bool,
+}
+
+impl From<&AppStatus> for StatusDto {
+    fn from(s: &AppStatus) -> Self {
+        StatusDto {
+            phase: s.phase.clone(),
+            device: s.device.clone(),
+            file: s.file.as_ref().map(|p| p.display().to_string()),
+            title: s.title.clone(),
+            plan: s.plan.clone(),
+            position: s.position,
+            duration: s.duration,
+            buffered_until: s.buffered_until,
+            player_state: s.player_state.clone(),
+            volume: s.volume,
+            subtitle: subtitle_key(s.subtitle),
+            audio_index: s.audio_index,
+            message: s.message.clone(),
+            busy: s.busy,
+        }
+    }
+}
+
+fn subtitle_key(c: SubtitleChoice) -> String {
+    match c {
+        SubtitleChoice::Auto => "auto".into(),
+        SubtitleChoice::Off => "off".into(),
+        SubtitleChoice::External => "file".into(),
+        SubtitleChoice::Embedded(i) => format!("emb:{i}"),
+    }
+}
+
+fn parse_subtitle(key: &str) -> SubtitleChoice {
+    match key {
+        "off" => SubtitleChoice::Off,
+        "file" => SubtitleChoice::External,
+        k => k
+            .strip_prefix("emb:")
+            .and_then(|i| i.parse().ok())
+            .map(SubtitleChoice::Embedded)
+            .unwrap_or(SubtitleChoice::Auto),
+    }
+}
+
+fn codec_name(v: &VideoCodec) -> String {
+    match v {
+        VideoCodec::H264 => "H.264".into(),
+        VideoCodec::Hevc => "HEVC".into(),
+        VideoCodec::Other(c) => c.trim_start_matches("x-").to_uppercase(),
+    }
+}
+
+fn audio_codec_name(a: &AudioCodec) -> String {
+    match a {
+        AudioCodec::Aac => "AAC".into(),
+        AudioCodec::Other(c) => match c.trim_start_matches("x-") {
+            "eac3" => "E-AC-3".into(),
+            "ac3" => "AC-3".into(),
+            "true-hd" => "TrueHD".into(),
+            "dts" => "DTS".into(),
+            other => other.to_uppercase(),
+        },
+    }
+}
+
+fn media_dto(m: &MediaInfo) -> MediaDto {
+    let options = subtitles::options(m);
+    let default_subtitle = if options.iter().any(|o| o.choice == SubtitleChoice::External) {
+        "file"
+    } else {
+        "off"
+    };
+    MediaDto {
+        path: m.path.display().to_string(),
+        title: m.title.clone(),
+        size_bytes: m.size_bytes,
+        duration: m.duration,
+        video: m.video.as_ref().map(|v| VideoDto {
+            codec: codec_name(&v.codec),
+            width: v.width,
+            height: v.height,
+            fps: v.fps,
+            bit_depth: v.bit_depth,
+            interlaced: v.interlaced,
+        }),
+        audio: m
+            .audio
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let lang = a
+                    .language
+                    .as_deref()
+                    .map(subtitles::language_name)
+                    .unwrap_or_else(|| "Unknown".into());
+                TrackDto {
+                    index: i,
+                    label: format!("{lang} · {} {} ch", audio_codec_name(&a.codec), a.channels),
+                }
+            })
+            .collect(),
+        subtitles: options
+            .into_iter()
+            .map(|o| SubtitleDto {
+                key: subtitle_key(o.choice),
+                label: o.label,
+                available: o.available,
+            })
+            .collect(),
+        default_subtitle: default_subtitle.into(),
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+fn startup_error(state: State<'_, AppState>) -> Option<String> {
+    state.startup_error.clone()
+}
+
+/// Video files given on the command line ("Open with", or files dropped on
+/// the exe), to add to the library at startup.
+#[tauri::command]
+fn startup_files() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file() && is_video_file(p))
+        .filter_map(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .map(|p| {
+            let s = p.display().to_string();
+            s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn server_port(state: State<'_, AppState>) -> Option<u16> {
+    state.ctl.as_ref().map(|c| c.port())
+}
+
+#[tauri::command]
+async fn discover(state: State<'_, AppState>) -> CmdResult<Vec<DeviceDto>> {
+    let found = tauri::async_runtime::spawn_blocking(|| {
+        discovery::discover(Duration::from_secs(4)).unwrap_or_default()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let dto = found.iter().map(DeviceDto::from).collect();
+    *state.devices.lock().unwrap() = found;
+    Ok(dto)
+}
+
+/// The dropped or picked paths that are video files.
+#[tauri::command]
+fn filter_videos(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| is_video_file(std::path::Path::new(p)))
+        .collect()
+}
+
+async fn probe_cached(state: &AppState, path: &str) -> CmdResult<MediaInfo> {
+    let path = PathBuf::from(path);
+    if let Some(m) = state.probes.lock().unwrap().get(&path) {
+        return Ok(m.clone());
+    }
+    let p = path.clone();
+    let media = tauri::async_runtime::spawn_blocking(move || film_cast::media::probe(&p))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)?;
+    state.probes.lock().unwrap().insert(path, media.clone());
+    Ok(media)
+}
+
+#[tauri::command]
+async fn probe(state: State<'_, AppState>, path: String) -> CmdResult<MediaDto> {
+    state.ctl()?;
+    Ok(media_dto(&probe_cached(&state, &path).await?))
+}
+
+/// What casting `path` to the device would do: copy or convert.
+#[tauri::command]
+async fn plan_for(
+    state: State<'_, AppState>,
+    path: String,
+    device_id: Option<String>,
+    audio: Option<usize>,
+    force_transcode: bool,
+    no_hevc: bool,
+) -> CmdResult<PlanDto> {
+    let media = probe_cached(&state, &path).await?;
+    let caps = device_id
+        .and_then(|id| {
+            let devices = state.devices.lock().unwrap();
+            devices.iter().find(|d| d.id == id).map(|d| d.caps())
+        })
+        .unwrap_or(discovery::DeviceCaps {
+            hevc: true,
+            hevc_10bit: true,
+            max_height: 2160,
+        });
+    let prefs = Prefs {
+        force_transcode,
+        no_hevc,
+        audio_index: audio,
+        subtitle: SubtitleChoice::Off,
+    };
+    let p = plan::plan(&media, caps, &prefs);
+    let video = match &p.video {
+        Some(VideoAction::Copy(c)) => format!("{} · original", codec_name(c)),
+        Some(VideoAction::TranscodeH264 { width, height, .. }) => {
+            format!("Convert to H.264 {width}×{height}")
+        }
+        None => "No video".into(),
+    };
+    let audio = match &p.audio {
+        Some(AudioAction::Copy) => "AAC · original".into(),
+        Some(AudioAction::TranscodeAac { channels, .. }) => format!("Convert to AAC {channels} ch"),
+        None => "No audio".into(),
+    };
+    let video_direct = !matches!(p.video, Some(VideoAction::TranscodeH264 { .. }));
+    let reasons = p
+        .reasons
+        .iter()
+        .map(|r| {
+            r.replace("x-eac3", "E-AC-3")
+                .replace("x-true-hd", "TrueHD")
+                .replace("x-ac3", "AC-3")
+                .replace("x-dts", "DTS")
+        })
+        .collect();
+    Ok(PlanDto {
+        direct: video_direct && !matches!(p.audio, Some(AudioAction::TranscodeAac { .. })),
+        video_direct,
+        video,
+        audio,
+        reasons,
+    })
+}
+
+/// A frame from the video as a data: URL (BMP), or null if it can't be read.
+#[tauri::command]
+async fn thumbnail(state: State<'_, AppState>, path: String) -> CmdResult<Option<String>> {
+    state.ctl()?;
+    let key = PathBuf::from(&path);
+    if let Some(t) = state.thumbs.lock().unwrap().get(&key) {
+        return Ok(t.clone());
+    }
+    let _one = state.thumb_lock.lock().await;
+    if let Some(t) = state.thumbs.lock().unwrap().get(&key) {
+        return Ok(t.clone());
+    }
+    let duration = probe_cached(&state, &path).await.ok().and_then(|m| m.duration);
+    let p = key.clone();
+    let url = tauri::async_runtime::spawn_blocking(move || thumbnail::grab(&p, duration, 480))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| tracing::debug!("thumbnail {path}: {e:#}"))
+        .ok();
+    state.thumbs.lock().unwrap().insert(key, url.clone());
+    Ok(url)
+}
+
+#[tauri::command]
+async fn cast(
+    state: State<'_, AppState>,
+    device_id: String,
+    path: String,
+    audio: Option<usize>,
+    subtitle: String,
+    force_transcode: bool,
+    no_hevc: bool,
+) -> CmdResult<()> {
+    let ctl = state.ctl()?;
+    let device = state
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|d| d.id == device_id)
+        .cloned()
+        .ok_or("That TV is no longer on the list. Refresh and pick it again.")?;
+    let prefs = Prefs {
+        force_transcode,
+        no_hevc,
+        audio_index: audio,
+        subtitle: parse_subtitle(&subtitle),
+    };
+    ctl.cast(device, PathBuf::from(path), 0.0, prefs)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn toggle_pause(state: State<'_, AppState>) -> CmdResult<()> {
+    state.ctl()?.toggle_pause().await.map_err(err)
+}
+
+#[tauri::command]
+async fn stop(state: State<'_, AppState>) -> CmdResult<()> {
+    state.ctl()?.stop().await.map_err(err)
+}
+
+#[tauri::command]
+async fn seek(state: State<'_, AppState>, position: f64) -> CmdResult<()> {
+    state.ctl()?.seek(position).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_volume(state: State<'_, AppState>, level: f64) -> CmdResult<()> {
+    state.ctl()?.set_volume(level).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_audio(state: State<'_, AppState>, index: usize) -> CmdResult<()> {
+    state.ctl()?.set_audio(index).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_subtitle(state: State<'_, AppState>, key: String) -> CmdResult<()> {
+    state
+        .ctl()?
+        .set_subtitle(parse_subtitle(&key))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn current_status(state: State<'_, AppState>) -> Option<StatusDto> {
+    state
+        .ctl
+        .as_ref()
+        .map(|c| StatusDto::from(&*c.status().borrow()))
+}
+
+// ---------------------------------------------------------------- startup
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "film_cast=info".into()),
+        )
+        .init();
+
+    // Our own Tokio runtime, shared with Tauri, so the controller's tasks and
+    // the async commands run on the same executor.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    tauri::async_runtime::set(rt.handle().clone());
+
+    let (ctl, fatal) = match film_cast::locate_gstreamer() {
+        Ok(_) => {
+            let ctl = rt
+                .block_on(Controller::start(film_cast::DEFAULT_HTTP_PORT))
+                .or_else(|_| rt.block_on(Controller::start(0)));
+            match ctl {
+                Ok(c) => (Some(c), None),
+                Err(e) => (None, Some(format!("Could not start the stream server: {e:#}"))),
+            }
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+
+    let state = AppState {
+        ctl: ctl.clone(),
+        startup_error: fatal,
+        devices: Mutex::default(),
+        probes: Mutex::default(),
+        thumbs: Mutex::default(),
+        thumb_lock: tokio::sync::Mutex::new(()),
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(move |app| {
+            // Push status to the UI whenever it changes (position ticks included).
+            if let Some(ctl) = ctl.clone() {
+                let handle = app.handle().clone();
+                let mut rx = ctl.status();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let dto = StatusDto::from(&*rx.borrow_and_update());
+                        let _ = handle.emit("status", dto);
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_focus();
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            startup_error,
+            startup_files,
+            server_port,
+            discover,
+            filter_videos,
+            probe,
+            plan_for,
+            thumbnail,
+            cast,
+            toggle_pause,
+            stop,
+            seek,
+            set_volume,
+            set_audio,
+            set_subtitle,
+            current_status,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building the film-cast window");
+
+    app.run(move |handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            // Stop the TV session and conversion before the process ends.
+            if let Some(ctl) = handle.state::<AppState>().ctl.clone() {
+                let _ = tauri::async_runtime::block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(3), ctl.stop()).await
+                });
+            }
+        }
+    });
+    drop(rt);
+}

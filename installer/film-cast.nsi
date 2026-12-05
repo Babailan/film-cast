@@ -28,6 +28,7 @@ SetCompressor /SOLID lzma
 !define FW_RULE "film-cast"
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
 
@@ -67,6 +68,18 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ; The app's window is drawn by Microsoft Edge WebView2 (part of Windows 11
+  ; and current Windows 10). Warn when it is missing instead of failing later.
+  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $0 == ""
+  ${OrIf} $0 == "0.0.0.0"
+    MessageBox MB_ICONEXCLAMATION|MB_OKCANCEL "film-cast needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC.$\r$\n$\r$\nInstall it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and run film-cast afterwards. Continue installing?" IDOK webview_ok
+    Abort
+    webview_ok:
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -142,9 +155,11 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; GStreamer plugin cache of the user running the uninstaller.
+  ; GStreamer plugin cache and the app window's data (library, settings) of
+  ; the user running the uninstaller.
   SetShellVarContext current
   RMDir /r "$LOCALAPPDATA\film-cast"
+  RMDir /r "$LOCALAPPDATA\io.github.babailan.filmcast"
 
   DeleteRegKey HKLM "${UNINST_KEY}"
 SectionEnd

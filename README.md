@@ -12,7 +12,8 @@ Google Cast built in, from Windows (Linux/macOS should work too).
   `.srt` / `.vtt` files, switchable during playback. Image subtitles (PGS, VobSub) are
   listed but not shown yet.
 - **Seeking**, pause, volume, audio track switching.
-- **CLI and desktop app.**
+- **Desktop app and CLI.** A library of your videos with thumbnails, a TV picker,
+  and a player bar; or ilm-cast cast from a terminal.
 - No accounts, no cloud: your computer serves the stream to the TV over your LAN.
 
 How it works is described in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -39,15 +40,23 @@ Only needed if you want to change film-cast. Building needs:
 - [GStreamer](https://gstreamer.freedesktop.org/download/) 1.24 or newer,
   **MSVC x86_64, complete install including development files**.
   `winget install gstreamerproject.gstreamer` works.
+- [Node.js](https://nodejs.org) 20 or newer, for the desktop app's front end.
 
 ```powershell
-. .\env.ps1          # finds GStreamer and sets PKG_CONFIG_PATH / PATH
-cargo build --release
+cd app; npm install; npm run build; cd ..   # desktop app UI (Svelte) -> app\dist
+. .\env.ps1                                  # finds GStreamer, sets PKG_CONFIG_PATH / PATH
+cargo build --release --workspace
 ```
 
 Binaries: `target\release\film-cast.exe` (CLI) and `target\release\film-cast-gui.exe`.
 These development builds use the installed GStreamer (default install folders,
 `GSTREAMER_1_0_ROOT_MSVC_X86_64`, or `PATH`). `film-cast.bat` also starts the app.
+
+The desktop app is [Tauri](https://tauri.app) 2 with a [Svelte](https://svelte.dev) 5,
+Tailwind CSS and [daisyUI](https://daisyui.com) front end in `app\`; its Rust side,
+`app\src-tauri`, calls the same library as the CLI. The built UI is embedded in
+the exe, so after changing `app\src` run `npm run build` in `app\` and rebuild.
+The theme is the `filmcast` block in `app\src\app.css`.
 
 ### Package and installer
 
@@ -84,7 +93,7 @@ film-cast cast "Movie.mkv" --start 45:00 --audio 1 # start position and audio tr
 film-cast subs "Movie.mkv"                         # list subtitle tracks
 film-cast subs "Movie.mkv" 2 > movie.vtt           # export embedded track 2 as WebVTT
 film-cast cast "Movie.mkv" --subs 2                # cast with embedded subtitle track 2 (or off, file)
-film-cast-gui                                      # desktop app (drag files in)
+film-cast-gui "Movie.mkv"                          # desktop app, with files in its library
 ```
 
 The installer already allows film-cast through Windows Firewall. With the zip or a
@@ -92,7 +101,7 @@ source build, Windows asks the first time whether film-cast may accept incoming
 connections: allow it on **private networks**; the TV fetches the stream from
 port 42080.
 
-Subtitles: embedded text tracks appear in the desktop app’s **Tracks** panel and in
+Subtitles: embedded text tracks appear in the desktop app’s side panel and in
 `film-cast subs`. A sidecar `Movie.srt` (or `Movie.en.srt`, `Movie.vtt`) next to
 `Movie.mkv` is picked up automatically. Subtitles are streamed in 6-second chunks
 alongside the video, so casting starts right away (nothing is read in advance) and

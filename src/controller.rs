@@ -363,13 +363,40 @@ impl Controller {
                 format!("Converting ({})…", plan.reasons.join("; "))
             }
         });
+        // A pipeline very rarely gets stuck before producing anything (seen
+        // once when restarting at a position); start it again once.
+        match self
+            .load_once(client, local_ip, media, plan, offset, subs)
+            .await
+        {
+            Err(e) if e.downcast_ref::<hls::StreamStalled>().is_some() => {
+                tracing::warn!("{e:#}; starting the stream again");
+                self.load_once(client, local_ip, media, plan, offset, subs)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn load_once(
+        &self,
+        client: &CastClient,
+        local_ip: IpAddr,
+        media: &MediaInfo,
+        plan: &StreamPlan,
+        offset: f64,
+        subs: &Subs,
+    ) -> Result<(Arc<Session>, Vec<Option<i64>>)> {
         let session = {
             let (media, plan, root) = (media.clone(), plan.clone(), self.root.clone());
             let tracks = subs.tracks.clone();
-            tokio::task::spawn_blocking(move || {
+            let start = tokio::task::spawn_blocking(move || {
                 Session::start(&media, &plan, &root, offset, tracks)
-            })
-            .await??
+            });
+            match tokio::time::timeout(hls::STARTUP_STALL, start).await {
+                Ok(joined) => joined??,
+                Err(_) => return Err(hls::StreamStalled.into()),
+            }
         };
         self.dirs
             .write()
@@ -402,6 +429,8 @@ impl Controller {
             Ok(ids) => Ok((session, ids)),
             Err(e) => {
                 self.dirs.write().unwrap().remove(&session.id);
+                // Stopping a stuck pipeline can block: do it off the async threads.
+                tokio::task::spawn_blocking(move || drop(session));
                 Err(e)
             }
         }

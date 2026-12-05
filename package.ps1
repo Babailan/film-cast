@@ -19,7 +19,8 @@
   bundle carries exactly what they load.
 
   Needs: the GStreamer MSVC x86_64 install (as for building), Visual Studio
-  C++ build tools (dumpbin) and Rust. The installer needs NSIS 3
+  C++ build tools (dumpbin), Rust and Node.js (for the app's web front end,
+  app\, which is built into film-cast-gui.exe). The installer needs NSIS 3
   (winget install NSIS.NSIS); without it only the folder and zip are made.
 
 .EXAMPLE
@@ -54,6 +55,8 @@ Set-StrictMode -Version Latest
 #                                               mpegpsdemux avi asf flv ogg
 #                                               id3demux apetag wavparse
 #   ssaparse (ASS track language when probing)  subparse
+#   appsrc/appsink (app thumbnails: playbin      app
+#   convert-sample)
 #   decoders besides FFmpeg                     dav1d vpx opus vorbis flac
 #                                               mpg123 d3d11 d3d12
 $Plugins = @(
@@ -63,7 +66,7 @@ $Plugins = @(
     'deinterlace', 'videoconvertscale', 'audioconvert', 'audioresample',
     'nvcodec', 'amfcodec', 'qsv', 'x264', 'libav', 'voaacenc', 'fdkaac',
     'matroska', 'isomp4', 'mpegtsdemux', 'mpegpsdemux', 'avi', 'asf', 'flv',
-    'ogg', 'id3demux', 'apetag', 'wavparse', 'subparse',
+    'ogg', 'id3demux', 'apetag', 'wavparse', 'subparse', 'app',
     'dav1d', 'vpx', 'opus', 'vorbis', 'flac', 'mpg123', 'd3d11', 'd3d12'
 )
 # Visual C++ runtime DLLs: copied next to the programs from System32.
@@ -109,11 +112,25 @@ Write-Host "GStreamer: $gst"
 
 if (-not $SkipBuild) {
     . (Join-Path $root 'env.ps1')
+    # npm and cargo print progress on stderr; Windows PowerShell turns that
+    # into errors when output is redirected. Exit codes are checked instead.
+    $ErrorActionPreference = 'Continue'
+    # The desktop app embeds its front end: build app\dist first.
+    Push-Location (Join-Path $root 'app')
+    try {
+        if (-not (Test-Path node_modules)) {
+            npm ci --no-fund --no-audit
+            if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+        }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw 'front-end build failed' }
+    } finally { Pop-Location }
     Push-Location $root
     try {
-        cargo build --release
+        cargo build --release --workspace
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     } finally { Pop-Location }
+    $ErrorActionPreference = 'Stop'
 }
 
 if (Test-Path $Output) { Remove-Item $Output -Recurse -Force }
@@ -189,6 +206,9 @@ film-cast bundles third-party software in the gstreamer folder:
   vorbis, flac, mpg123, ...) under their own open-source licences.
 - Microsoft Visual C++ runtime DLLs, redistributable under the Visual Studio
   licence terms.
+- Tauri, Svelte, Tailwind CSS and daisyUI (the desktop app's window and
+  front end, built into film-cast-gui.exe): MIT / Apache-2.0.
+  The window is drawn by Microsoft Edge WebView2, which is part of Windows.
 
 The GStreamer binaries are the unmodified official MSVC x86_64 build from
 $gst

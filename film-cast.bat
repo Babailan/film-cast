@@ -13,7 +13,7 @@ if not exist "%GST%bin\gstreamer-1.0-0.dll" (
 set "PATH=%GST%bin;%PATH%"
 set "EXE=%~dp0target\release\film-cast-gui.exe"
 if not exist "%EXE%" (
-  echo %EXE% is missing. Build it first: . .\env.ps1 ; cargo build --release
+  echo %EXE% is missing. Build it first: cd app ; npm install ; npm run build ; cd .. ; . .\env.ps1 ; cargo build --release --workspace
   pause
   exit /b 1
 )

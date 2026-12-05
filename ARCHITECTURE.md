@@ -77,8 +77,17 @@ pulls the stream from there.
    is in the stream, so switching is an `EDIT_TRACKS_INFO`, including from the TV's
    own menu. (`film-cast subs FILE N` still exports a whole track in one pass.)
 
-Front ends: `film-cast` (CLI) and `film-cast-gui` (egui desktop app).
-Both drive the same `Controller`.
+Front ends: `film-cast` (CLI, `src/bin/film-cast.rs`) and `film-cast-gui`, the desktop
+app (`app/`). Both drive the same `Controller`.
+
+The desktop app is Tauri 2. `app/src-tauri/src/main.rs` wraps the library in
+commands (`discover`, `probe`, `plan_for`, `thumbnail`, `cast`, `seek`,
+`set_subtitle`, ...) and pushes the controller's `AppStatus` to the window as a
+`status` event on every change. The window (`app/src`, Svelte 5 + daisyUI) only
+sends commands and renders state; video never passes through it, so the web view
+adds no streaming cost. Thumbnails are one frame decoded by `playbin` and
+`convert-sample` (`app/src-tauri/src/thumbnail.rs`), sent as a BMP data URL. The
+library, picks and options are kept in the web view's `localStorage`.
 
 ## How this relates to Airflow
 

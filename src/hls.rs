@@ -33,6 +33,23 @@ pub const MASTER: &str = "master.m3u8";
 const VIDEO_PL: &str = "v.m3u8";
 const AUDIO_PL: &str = "a.m3u8";
 
+/// A session that has produced no audio or video by now is stuck, not slow:
+/// remuxing writes its first files within a second, and even a 4K CPU
+/// transcode within a few seconds.
+pub const STARTUP_STALL: Duration = Duration::from_secs(30);
+
+/// The pipeline started but never produced any output (see [`STARTUP_STALL`]).
+#[derive(Debug)]
+pub struct StreamStalled;
+
+impl std::fmt::Display for StreamStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the stream did not start (no data after {}s)", STARTUP_STALL.as_secs())
+    }
+}
+
+impl std::error::Error for StreamStalled {}
+
 #[derive(Debug, Default, Clone)]
 pub struct SessionState {
     pub error: Option<String>,
@@ -260,14 +277,32 @@ impl Session {
         }
     }
 
+    /// Whether any audio or video has been written (an init segment exists).
+    fn has_output(&self) -> bool {
+        std::fs::read_dir(&self.dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("v_") || name.starts_with("a_")
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// Wait until at least `min_secs` are segmented (or the file ended), then
-    /// write the master playlist.
+    /// write the master playlist. Fails with [`StreamStalled`] when nothing at
+    /// all comes out within [`STARTUP_STALL`].
     pub async fn wait_ready(&self, min_secs: f64, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         loop {
             let st = self.state();
             if let Some(e) = st.error {
                 bail!("conversion failed: {e}");
+            }
+            if started.elapsed() > STARTUP_STALL && !self.has_output() {
+                return Err(StreamStalled.into());
             }
             let media_ready =
                 self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0);
