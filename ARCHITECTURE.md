@@ -55,8 +55,10 @@ pulls the stream from there.
    fmp4`, `streamType: BUFFERED`. The device lists the subtitle renditions it found in
    `media.tracks` and assigns their ids; `EDIT_TRACKS_INFO` selects one.
 7. **Controller** (`src/controller.rs`) ties it together:
-   - **Pacing:** pauses the pipeline when it is more than 90 s ahead of the TV and
-     resumes it under 45 s, so a 60 GB remux does not fill the disk at full speed.
+   - **Pacing:** everything is converted on the fly. A pad probe on each demuxer
+     output holds buffers whose timestamp is more than 90 s past the TV's position
+     (`AHEAD_SECS` in `hls.rs`); the monitor moves that limit as the TV reports its
+     position. The file is read and converted at playback speed, never all at once.
    - **Seeking:** inside the range the TV can seek in, it sends a Cast `SEEK`.
      Otherwise it starts a new session at the target time and LOADs it again.
      The TV's player treats the growing `EVENT` playlist as live, and its live

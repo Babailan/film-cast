@@ -215,7 +215,24 @@ async fn run() -> Result<()> {
                 t0.elapsed().as_secs_f64(),
                 session.start_time()
             );
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            // Act as a TV that starts playing now, in real time, so the
+            // pacing (conversion stays AHEAD_SECS ahead) can be watched.
+            let played = std::time::Instant::now();
+            let mut last_print = 0;
+            while played.elapsed().as_secs() < seconds {
+                let pos = played.elapsed().as_secs_f64();
+                session.set_player_position(pos);
+                let secs = played.elapsed().as_secs();
+                if secs >= last_print + 5 {
+                    last_print = secs;
+                    let produced = session.produced_secs();
+                    println!(
+                        "  playing {pos:5.1} s  converted {produced:6.1} s  ahead {:5.1} s",
+                        produced - pos
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             let produced = session.produced_secs();
             println!(
                 "converted {produced:.1} s in {:.1} s ({:.0}% of realtime)",

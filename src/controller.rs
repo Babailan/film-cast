@@ -21,9 +21,6 @@ use crate::server::{self, SessionDirs};
 use crate::subtitles::{self, SubtitleChoice};
 use crate::textstream::{self, TextSource, TextTrack};
 
-/// Keep conversion between these many seconds ahead of the player.
-const AHEAD_PAUSE: f64 = 90.0;
-const AHEAD_RESUME: f64 = 45.0;
 /// Seconds that must be segmented before the TV is told to play.
 const READY_SECS: f64 = 12.0;
 /// How long to wait for the device to list the subtitle renditions after LOAD.
@@ -474,12 +471,7 @@ impl Controller {
                     st.current_time
                 };
                 let produced = session.produced_secs();
-                let ahead = produced - rel;
-                if ahead > AHEAD_PAUSE {
-                    session.set_throttled(true);
-                } else if ahead < AHEAD_RESUME {
-                    session.set_throttled(false);
-                }
+                session.set_player_position(rel);
 
                 let sess = session.state();
                 this.set(|s| {

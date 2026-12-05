@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,47 @@ const AUDIO_PL: &str = "a.m3u8";
 /// remuxing writes its first files within a second, and even a 4K CPU
 /// transcode within a few seconds.
 pub const STARTUP_STALL: Duration = Duration::from_secs(30);
+
+/// How far conversion may run ahead of the TV's playback position, in seconds
+/// of source time. The demuxer is held at this point, so the file is read and
+/// converted on the fly, never all at once.
+pub const AHEAD_SECS: f64 = 90.0;
+
+/// Holds the demuxer's output at `limit_ns` (source time) until playback moves on.
+struct Pacer {
+    limit_ns: AtomicU64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Pacer {
+    fn set_limit(&self, secs: f64) {
+        self.limit_ns
+            .store((secs.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+    }
+
+    /// Block the streaming thread while `pts_ns` is past the limit. Returns
+    /// early when the session stops or the pad starts flushing (a seek).
+    fn wait(&self, pad: &gst::Pad, pts_ns: u64) {
+        while pts_ns > self.limit_ns.load(Ordering::Relaxed)
+            && !self.stop.load(Ordering::Relaxed)
+            && !pad.pad_flags().contains(gst::PadFlags::FLUSHING)
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Pace `pad`: each buffer waits until it is within [`AHEAD_SECS`] of playback.
+fn pace(pad: &gst::Pad, pacer: Arc<Pacer>) {
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+            && let Some(pts) = buf.pts()
+        {
+            pacer.wait(pad, pts.nseconds());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
 
 /// The pipeline started but never produced any output (see [`STARTUP_STALL`]).
 #[derive(Debug)]
@@ -71,7 +112,7 @@ pub struct Session {
     pub text: Arc<TextStreams>,
     state: Arc<Mutex<SessionState>>,
     stop: Arc<AtomicBool>,
-    paused: AtomicBool,
+    pacer: Arc<Pacer>,
     est_kbps: u32,
     language: Option<String>,
 }
@@ -128,12 +169,19 @@ impl Session {
         let seeking = offset > 0.5;
         let actual_start = Arc::new(Mutex::new(if seeking { None } else { Some(0.0) }));
         let text = TextStreams::new(texts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let pacer = Arc::new(Pacer {
+            limit_ns: AtomicU64::new(0),
+            stop: stop.clone(),
+        });
+        pacer.set_limit(offset + AHEAD_SECS);
         {
             let weak = pipeline.downgrade();
             let plan = plan.clone();
             let (vsink, asink) = (vsink.clone(), asink.clone());
             let actual_start = actual_start.clone();
             let text = text.clone();
+            let pacer = pacer.clone();
             let ids: Vec<Option<String>> =
                 media.subtitles.iter().map(|s| s.stream_id.clone()).collect();
             parse.connect_pad_added(move |_, pad| {
@@ -145,6 +193,7 @@ impl Session {
                 }
                 let mut links = links.lock().unwrap();
                 // Probes run after the seek gate, so they only see kept data.
+                pace(pad, pacer.clone());
                 track_progress(pad, &text);
                 collect_subtitles(pad, &text, &ids, &mut links);
                 if let Err(e) = on_pad(
@@ -196,7 +245,6 @@ impl Session {
         }
 
         let state = Arc::new(Mutex::new(SessionState::default()));
-        let stop = Arc::new(AtomicBool::new(false));
         spawn_bus_watch(&pipeline, state.clone(), stop.clone())?;
 
         text.init(&dir)?;
@@ -227,7 +275,7 @@ impl Session {
             text,
             state,
             stop,
-            paused: AtomicBool::new(false),
+            pacer,
             est_kbps,
             language: media
                 .audio
@@ -264,17 +312,11 @@ impl Session {
         if secs.is_finite() { secs } else { 0.0 }
     }
 
-    /// Pause or resume the pipeline to keep it a bounded distance ahead of the player.
-    pub fn set_throttled(&self, throttled: bool) {
-        if self.paused.swap(throttled, Ordering::SeqCst) != throttled {
-            let target = if throttled {
-                gst::State::Paused
-            } else {
-                gst::State::Playing
-            };
-            tracing::debug!(id = %self.id, ?target, "pacing");
-            let _ = self.pipeline.set_state(target);
-        }
+    /// Tell the session where playback is (`rel` seconds into this session's
+    /// stream); conversion continues up to [`AHEAD_SECS`] past it.
+    pub fn set_player_position(&self, rel: f64) {
+        self.pacer
+            .set_limit(self.start_time() + rel.max(0.0) + AHEAD_SECS);
     }
 
     /// Whether any audio or video has been written (an init segment exists).
