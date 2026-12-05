@@ -41,7 +41,13 @@ pulls the stream from there.
    `filesrc → parsebin → (copy: h264parse/h265parse | transcode: decodebin →
    videoconvert → videoscale → x264enc) → hlscmafsink` for video and a matching
    AAC branch to a second `hlscmafsink` for audio. Output is CMAF/fMP4
-   segments (4 s target) plus `EVENT` playlists. film-cast writes `master.m3u8`
+   segments (4 s target) plus `EVENT` playlists. A copy can only start a
+   segment at the source's keyframes, often 10 s apart, which makes 30-50 MB
+   segments of 4K video; a Google TV stalls while it takes one in, and its
+   subtitles freeze and skip. Copied video is therefore cut into ~2 s CMAF
+   chunks (`chunk-duration` on the sink's muxer), each its own segment, most of
+   them starting between keyframes; the master playlist then leaves out
+   `EXT-X-INDEPENDENT-SEGMENTS`. film-cast writes `master.m3u8`
    itself, with an `EXT-X-MEDIA` audio group and the real `CODECS` string read
    from the negotiated caps.
 5. **HTTP server** (`src/server.rs`): axum on `0.0.0.0:42080`, routes
@@ -74,6 +80,8 @@ pulls the stream from there.
    Embedded tracks come from the same demuxer pass as the video: pad probes collect
    the samples, and a writer thread emits 6 s WebVTT chunks (`s{k}_NNNNN.vtt`) and a
    growing `EVENT` playlist (`s{k}.m3u8`) once the demuxer is past a chunk's end.
+   Each cue is written once, in the chunk where it starts (as ffmpeg does), not
+   repeated in every chunk it overlaps.
    Cue times are relative to the session's first frame, with `X-TIMESTAMP-MAP`
    set from the first segment's `tfdt`. Nothing is read in advance, every text track
    is in the stream, so switching is an `EDIT_TRACKS_INFO`, including from the TV's

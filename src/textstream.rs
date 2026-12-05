@@ -209,17 +209,23 @@ fn playlist(k: usize, chunks: usize, end: Option<f64>) -> String {
     p
 }
 
-/// WebVTT chunk with the cues overlapping `[a, b)` (session time).
+/// WebVTT chunk with the cues that start in `[a, b)` (session time).
+///
+/// Each cue is written once, in the chunk where it starts, even when it runs
+/// past the chunk's end; that is how ffmpeg segments WebVTT. Repeating a cue in
+/// every chunk it overlaps leaves merging the copies to the player, and Cast
+/// receivers then cut it short or show it twice. A cue already showing when
+/// the session starts goes into the first chunk.
 fn chunk(cues: &[Cue], start: f64, a: f64, b: f64, timestamp_map: u64) -> String {
     let mut out = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{timestamp_map},LOCAL:00:00:00.000\n\n");
     for c in cues {
-        let (s, e) = (c.start - start, c.end - start);
-        if e <= a || s >= b || e <= 0.0 {
+        let (s, e) = ((c.start - start).max(0.0), c.end - start);
+        if e <= 0.0 || s < a || s >= b {
             continue;
         }
         out.push_str(&format!(
             "{} --> {}\n{}\n\n",
-            vtt_ts(s.max(0.0)),
+            vtt_ts(s),
             vtt_ts(e),
             c.text
         ));
@@ -297,17 +303,24 @@ mod tests {
     }
 
     #[test]
-    fn chunk_keeps_overlapping_cues_relative_to_start() {
+    fn chunk_has_each_cue_once_where_it_starts() {
         let cues = vec![
+            Cue { start: 98.0, end: 101.0, text: "x".into() },
             Cue { start: 100.0, end: 102.0, text: "a".into() },
             Cue { start: 105.0, end: 107.0, text: "b".into() },
-            Cue { start: 112.0, end: 113.0, text: "c".into() },
+            Cue { start: 107.0, end: 113.5, text: "c".into() },
+            Cue { start: 112.0, end: 113.0, text: "d".into() },
         ];
-        let c = chunk(&cues, 100.0, 6.0, 12.0, 900);
-        assert!(c.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900,LOCAL:00:00:00.000\n"));
-        assert!(!c.contains("\na\n"));
-        assert!(c.contains("00:00:05.000 --> 00:00:07.000\nb"));
-        assert!(!c.contains("\nc\n"));
+        let first = chunk(&cues, 100.0, 0.0, 6.0, 900);
+        assert!(first.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900,LOCAL:00:00:00.000\n"));
+        // Already showing when the session starts: kept, clamped to 0.
+        assert!(first.contains("00:00:00.000 --> 00:00:01.000\nx"));
+        // Runs past the chunk's end: whole, and only here.
+        assert!(first.contains("00:00:05.000 --> 00:00:07.000\nb"));
+        let second = chunk(&cues, 100.0, 6.0, 12.0, 900);
+        assert!(!second.contains("\nb\n") && !second.contains("\nx\n"));
+        assert!(second.contains("00:00:07.000 --> 00:00:13.500\nc"));
+        assert!(!second.contains("\nd\n"));
     }
 
     #[test]

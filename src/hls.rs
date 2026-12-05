@@ -29,6 +29,8 @@ use crate::subtitles::TextKind;
 use crate::textstream::{self, TextStreams, TextTrack};
 
 pub const TARGET_SEGMENT_SECS: u32 = 4;
+/// Segment length for copied video, cut between the source's keyframes.
+const COPY_CHUNK_SECS: f64 = 2.0;
 pub const MASTER: &str = "master.m3u8";
 const VIDEO_PL: &str = "v.m3u8";
 const AUDIO_PL: &str = "a.m3u8";
@@ -151,12 +153,19 @@ impl Session {
         let vsink = plan
             .video
             .as_ref()
-            .map(|_| cmaf_sink(&pipeline, &dir, "v"))
+            .map(|v| {
+                // A copy can only start a segment at the source's keyframes,
+                // which may be 10 s apart: 30-50 MB segments of 4K video that
+                // stall the TV's receiver (its subtitles freeze while it
+                // takes one in). Split them into ~2 s CMAF chunks instead.
+                let chunk = matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS);
+                cmaf_sink(&pipeline, &dir, "v", chunk)
+            })
             .transpose()?;
         let asink = plan
             .audio
             .as_ref()
-            .map(|_| cmaf_sink(&pipeline, &dir, "a"))
+            .map(|_| cmaf_sink(&pipeline, &dir, "a", None))
             .transpose()?;
 
         let fps = media
@@ -376,7 +385,11 @@ impl Session {
                 .unwrap_or_else(|| fallback.to_string())
         };
 
-        let mut m = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        let mut m = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
+        // Copied video is chunked between keyframes (see `cmaf_sink`).
+        if !matches!(self.plan.video, Some(VideoAction::Copy(_))) {
+            m.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        }
         let mut codecs = Vec::new();
         let mut extra = String::new();
 
@@ -465,7 +478,15 @@ fn make(factory: &str) -> Result<gst::Element> {
     })
 }
 
-fn cmaf_sink(pipeline: &gst::Pipeline, dir: &Path, prefix: &str) -> Result<gst::Element> {
+/// `chunk`: also cut segments every this many seconds between keyframes.
+/// Such segments may start with a non-key frame, which players accept when
+/// playing in order (the playlist then must not claim independent segments).
+fn cmaf_sink(
+    pipeline: &gst::Pipeline,
+    dir: &Path,
+    prefix: &str,
+    chunk: Option<f64>,
+) -> Result<gst::Element> {
     let sink = make("hlscmafsink")?;
     let p = |name: String| dir.join(name).to_string_lossy().to_string();
     sink.set_property("init-location", p(format!("{prefix}_init%05d.mp4")));
@@ -476,6 +497,14 @@ fn cmaf_sink(pipeline: &gst::Pipeline, dir: &Path, prefix: &str) -> Result<gst::
     sink.set_property("max-files", 0u32);
     sink.set_property("sync", false);
     sink.set_property_from_str("playlist-type", "event");
+    if let Some(secs) = chunk {
+        // hlscmafsink writes every chunk its muxer emits as a segment.
+        let mux = sink
+            .downcast_ref::<gst::Bin>()
+            .and_then(|b| b.by_name("muxer"))
+            .context("hlscmafsink has no muxer to set chunk-duration on")?;
+        mux.set_property("chunk-duration", gst::ClockTime::from_nseconds((secs * 1e9) as u64));
+    }
     pipeline.add(&sink)?;
     Ok(sink)
 }
