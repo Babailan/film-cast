@@ -221,8 +221,16 @@ impl Controller {
         start: f64,
         prefs: Prefs,
     ) -> Result<()> {
+        tracing::info!(
+            "cast {} to {} ({}) from {}; prefs {prefs:?}",
+            file.display(),
+            device.name,
+            device.addr,
+            crate::fmt_time(start)
+        );
         let result = self.cast_inner(device, file, start, prefs).await;
         if let Err(e) = &result {
+            tracing::error!("cast failed: {e:#}");
             self.set(|s| {
                 s.phase = "Error".into();
                 s.message = format!("{e:#}");
@@ -408,7 +416,8 @@ impl Controller {
             let media_json = media_payload(&base, media, offset, !subs.tracks.is_empty());
             tracing::info!("LOAD {base}/{}", hls::MASTER);
             self.set(|s| s.message = "Starting playback on the TV…".into());
-            client.load(media_json, 0.0, &[]).await?;
+            let media_session = client.load(media_json, 0.0, &[]).await?;
+            tracing::info!("TV accepted the stream (media session {media_session})");
             let ids = device_track_ids(client, subs.tracks.len()).await;
             let mut wanted = subs.clone();
             wanted.device_ids = ids.clone();
@@ -449,6 +458,7 @@ impl Controller {
         let mut rx = client.status();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
+            let mut watch = PlaybackWatch::new(&session.id);
             loop {
                 tokio::select! {
                     _ = tick.tick() => { let _ = client.get_media_status().await; }
@@ -474,6 +484,7 @@ impl Controller {
                 session.set_player_position(rel);
 
                 let sess = session.state();
+                watch.observe(&st, offset + rel.max(0.0), produced - rel, duration, &sess);
                 this.set(|s| {
                     s.position = offset + rel.max(0.0);
                     s.buffered_until = (offset + produced).min(duration.unwrap_or(f64::MAX));
@@ -509,7 +520,9 @@ impl Controller {
         let Some(pb) = cur.as_ref() else {
             bail!("nothing is playing")
         };
-        if pb.client.status().borrow().player_state == "PAUSED" {
+        let paused = pb.client.status().borrow().player_state == "PAUSED";
+        tracing::info!("{} requested", if paused { "resume" } else { "pause" });
+        if paused {
             pb.client.play().await
         } else {
             pb.client.pause().await
@@ -521,6 +534,7 @@ impl Controller {
         let Some(pb) = cur.as_ref() else {
             bail!("nothing is playing")
         };
+        tracing::debug!("volume {:.0}%", level * 100.0);
         pb.client.set_volume(level).await
     }
 
@@ -531,6 +545,7 @@ impl Controller {
         let Some(pb) = cur.as_mut() else {
             bail!("nothing is playing")
         };
+        tracing::info!("subtitles: {choice:?}");
         if let SubtitleChoice::Embedded(i) = choice {
             subtitles::ensure_text(&pb.media, i)?;
         }
@@ -569,6 +584,7 @@ impl Controller {
         pb.prefs.audio_index = Some(index);
         let plan = plan::plan(&pb.media, pb.device.caps(), &pb.prefs);
         let position = self.status.borrow().position;
+        tracing::info!("audio track #{index} at {}: {plan}", crate::fmt_time(position));
         self.restart(pb, position, plan).await
     }
 
@@ -588,6 +604,10 @@ impl Controller {
         // live edge, which advances in real time, not with conversion.
         let seekable = pb.client.status().borrow().seekable_end;
         let limit = (pb.session.produced_secs() - 2.0).min(seekable.unwrap_or(f64::MAX));
+        tracing::info!(
+            "seek to {} (TV time {player_t:.1}s, seekable up to {limit:.1}s)",
+            crate::fmt_time(target)
+        );
         if rel >= 0.0 && player_t <= limit {
             pb.client.seek(player_t).await?;
             // Some receivers clamp without reporting a range; check where it landed.
@@ -614,6 +634,7 @@ impl Controller {
         target: f64,
         plan: StreamPlan,
     ) -> Result<()> {
+        tracing::info!("restarting the stream at {}", crate::fmt_time(target));
         self.set(|s| {
             s.busy = true;
             s.message = format!("Loading at {}…", crate::fmt_time(target));
@@ -625,7 +646,7 @@ impl Controller {
             )
             .await;
         self.set(|s| s.busy = false);
-        let (session, plan, ids) = result?;
+        let (session, plan, ids) = result.inspect_err(|e| tracing::error!("restart failed: {e:#}"))?;
         self.end_playback(pb);
         let timebase = Arc::new(AtomicU8::new(0));
         let monitor = self.spawn_monitor(
@@ -654,6 +675,11 @@ impl Controller {
     pub async fn stop(&self) -> Result<()> {
         let pb = self.current.lock().await.take();
         if let Some(pb) = pb {
+            tracing::info!(
+                "stop at {} ({})",
+                crate::fmt_time(self.status.borrow().position),
+                pb.media.path.display()
+            );
             self.end_playback(&pb);
             let _ = pb.client.stop().await;
         }
@@ -665,6 +691,147 @@ impl Controller {
             };
         });
         Ok(())
+    }
+}
+
+/// Writes what playback is doing to the log: TV state changes, a heartbeat
+/// every [`HEARTBEAT`], and warnings when the TV's position stops moving
+/// while it says it plays, or it buffers for long. Meant for problems that
+/// appear only after a long time.
+struct PlaybackWatch {
+    session: String,
+    state: String,
+    idle_reason: Option<String>,
+    last_heartbeat: std::time::Instant,
+    /// TV position and since when it has not changed (while PLAYING).
+    position: f64,
+    unchanged_since: std::time::Instant,
+    stuck_warned: bool,
+    buffering_since: Option<std::time::Instant>,
+    buffering_warned: bool,
+    error_logged: bool,
+    connected: bool,
+}
+
+const HEARTBEAT: Duration = Duration::from_secs(60);
+/// TV position frozen this long while PLAYING is logged as a stall.
+const STUCK_AFTER: Duration = Duration::from_secs(6);
+/// BUFFERING this long is logged.
+const LONG_BUFFERING: Duration = Duration::from_secs(5);
+
+impl PlaybackWatch {
+    fn new(session: &str) -> Self {
+        let now = std::time::Instant::now();
+        // Counts so far belong to the previous session.
+        server::take_served();
+        PlaybackWatch {
+            session: session.to_string(),
+            state: String::new(),
+            idle_reason: None,
+            last_heartbeat: now,
+            position: -1.0,
+            unchanged_since: now,
+            stuck_warned: false,
+            buffering_since: None,
+            buffering_warned: false,
+            error_logged: false,
+            connected: true,
+        }
+    }
+
+    /// `position`: source-file seconds; `ahead`: converted seconds past it.
+    fn observe(
+        &mut self,
+        st: &PlayerStatus,
+        position: f64,
+        ahead: f64,
+        duration: Option<f64>,
+        sess: &hls::SessionState,
+    ) {
+        let now = std::time::Instant::now();
+        let at = crate::fmt_time(position);
+
+        if st.player_state != self.state || st.idle_reason != self.idle_reason {
+            let reason = st.idle_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+            let line = format!(
+                "TV {} -> {}{reason} at {at}, converted {ahead:.0}s ahead",
+                if self.state.is_empty() { "?" } else { &self.state },
+                st.player_state,
+            );
+            if st.idle_reason.as_deref() == Some("ERROR") {
+                tracing::error!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+            self.state = st.player_state.clone();
+            self.idle_reason = st.idle_reason.clone();
+        }
+
+        // Stalls: position not moving while the TV reports PLAYING.
+        if st.player_state == "PLAYING" && (st.current_time - self.position).abs() < 0.01 {
+            let frozen = now - self.unchanged_since;
+            if frozen >= STUCK_AFTER && !self.stuck_warned {
+                tracing::warn!(
+                    "TV position stuck at {at} for {:.0}s while PLAYING; converted {ahead:.0}s ahead",
+                    frozen.as_secs_f64()
+                );
+                self.stuck_warned = true;
+            }
+        } else {
+            if self.stuck_warned {
+                tracing::info!(
+                    "TV position moving again after {:.0}s, at {at}",
+                    (now - self.unchanged_since).as_secs_f64()
+                );
+            }
+            self.stuck_warned = false;
+            self.position = st.current_time;
+            self.unchanged_since = now;
+        }
+
+        if st.player_state == "BUFFERING" {
+            let since = *self.buffering_since.get_or_insert(now);
+            if now - since >= LONG_BUFFERING && !self.buffering_warned {
+                tracing::warn!("TV buffering for {:.0}s at {at}; converted {ahead:.0}s ahead", (now - since).as_secs_f64());
+                self.buffering_warned = true;
+            }
+        } else if let Some(since) = self.buffering_since.take() {
+            if self.buffering_warned {
+                tracing::info!("TV buffered for {:.0}s", (now - since).as_secs_f64());
+            }
+            self.buffering_warned = false;
+        }
+
+        if let Some(e) = &sess.error
+            && !self.error_logged
+        {
+            tracing::error!("conversion failed at {at}: {e}");
+            self.error_logged = true;
+        }
+        if !st.connected && self.connected {
+            tracing::error!("lost the connection to the TV at {at}");
+        }
+        self.connected = st.connected;
+
+        if now - self.last_heartbeat >= HEARTBEAT {
+            let secs = (now - self.last_heartbeat).as_secs_f64();
+            self.last_heartbeat = now;
+            let served = server::take_served();
+            let memory = crate::logging::memory_mb()
+                .map(|(private, ws)| format!(", memory {private:.0} MB (working set {ws:.0} MB)"))
+                .unwrap_or_default();
+            let total = duration.map(crate::fmt_time).unwrap_or_else(|| "?".into());
+            tracing::info!(
+                "heartbeat {}: TV {} at {at} / {total}, converted {ahead:.0}s ahead{}; \
+                 served {} files, {:.1} Mbit/s{}{memory}",
+                self.session,
+                st.player_state,
+                if sess.eos { " (conversion finished)" } else { "" },
+                served.files,
+                served.bytes as f64 * 8.0 / secs / 1e6,
+                if served.missing > 0 { format!(", {} missing", served.missing) } else { String::new() },
+            );
+        }
     }
 }
 

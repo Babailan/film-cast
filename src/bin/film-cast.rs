@@ -94,6 +94,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    film_cast::logging::init("cli");
     if let Err(e) = film_cast::locate_gstreamer() {
         eprintln!("{e}");
         std::process::exit(1);
@@ -102,14 +103,6 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "film_cast=info".into()),
-        )
-        .with_target(false)
-        .init();
-
     match Cli::parse().command {
         Command::Devices { timeout } => {
             let devices = find_devices(timeout).await?;

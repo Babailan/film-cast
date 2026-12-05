@@ -120,6 +120,7 @@ impl CastClient {
             .connect(rustls::pki_types::ServerName::from(addr.ip()), tcp)
             .await
             .context("TLS handshake with the Cast device failed")?;
+        tracing::info!("connected to Cast device {addr}");
         let (mut rd, mut wr) = tokio::io::split(tls);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<CastMessage>();
@@ -250,6 +251,7 @@ impl CastClient {
                     json!({"type": "CONNECT", "origin": {}}),
                 )?;
                 *self.transport_id.lock().unwrap() = Some(tid.clone());
+                tracing::info!("media receiver running (transport {tid})");
                 return Ok(tid);
             }
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -389,7 +391,16 @@ fn handle_incoming(
         ));
         return;
     }
+    // Replies that report a failure: LOAD_FAILED, INVALID_REQUEST, …
+    if matches!(
+        kind,
+        "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR"
+            | "LAUNCH_ERROR"
+    ) {
+        tracing::warn!("Cast device replied {kind}: {text}");
+    }
     if msg.namespace == NS_CONNECTION && kind == "CLOSE" {
+        tracing::info!("Cast device closed the channel from {}", msg.source_id);
         status_tx.send_modify(|s| {
             s.media_session_id = None;
             s.player_state = "IDLE".into();

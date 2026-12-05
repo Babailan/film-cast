@@ -465,10 +465,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let produced = self.produced_secs();
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.pipeline.set_state(gst::State::Null);
-        let _ = std::fs::remove_dir_all(&self.dir);
-        tracing::debug!(id = %self.id, "session closed");
+        if let Err(e) = std::fs::remove_dir_all(&self.dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("could not delete {}: {e}", self.dir.display());
+        }
+        tracing::info!(id = %self.id, "session closed after converting {produced:.0}s");
     }
 }
 

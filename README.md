@@ -121,7 +121,16 @@ If the TV rejects a copied HEVC stream, film-cast automatically retries with H.2
 
 ## Troubleshooting
 
-- `RUST_LOG=film_cast=debug` for detailed logs; `GST_DEBUG=3` for GStreamer.
+- **Log files:** every run writes to `%LOCALAPPDATA%\film-cast\logs`
+  (`app.YYYY-MM-DD.log` for the desktop app, `cli.YYYY-MM-DD.log` for the command line;
+  the last 14 days are kept). The log button in the app's top bar opens the folder.
+  While casting, a heartbeat line every minute records the TV's state and position,
+  how far conversion is ahead, the data rate and memory use; stalls, long buffering,
+  lost connections, TV errors and GStreamer warnings are logged as they happen.
+  Attach the log when reporting a problem.
+- `FILM_CAST_LOG=film_cast=trace` writes every request and Cast message to the log file;
+  `RUST_LOG=film_cast=debug` shows more on the console; `GST_DEBUG=3` gives GStreamer's
+  own output instead of routing it to the log.
 - `FILM_CAST_ENCODER=x264enc` forces the CPU encoder if a GPU encoder misbehaves.
 - `film-cast test-stream Movie.mkv --keep out` converts without a TV and keeps
   the HLS output for inspection.

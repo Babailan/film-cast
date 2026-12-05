@@ -49,6 +49,15 @@ export function toast(message, kind = "error") {
   }, 6000);
 }
 
+/** Write a problem seen in the window to film-cast's log file. */
+export function logProblem(level, message) {
+  invoke("log_ui", { level, message: String(message) }).catch(() => {});
+}
+
+export async function openLogs() {
+  await call("open_logs");
+}
+
 /** invoke() that shows failures as a toast and returns null. */
 async function call(cmd, args) {
   try {

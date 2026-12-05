@@ -1,5 +1,5 @@
 <script>
-  import { app, scan, persist, device } from "./store.svelte.js";
+  import { app, scan, persist, device, openLogs } from "./store.svelte.js";
   import Icon from "./Icon.svelte";
 
   const current = $derived(device());
@@ -64,6 +64,14 @@
       {/each}
     </ul>
   </div>
+
+  <button
+    class="btn btn-square btn-ghost rounded-xl"
+    title="Open the log files (to report a problem)"
+    onclick={openLogs}
+  >
+    <Icon name="log" />
+  </button>
 
   <button
     class="btn btn-square btn-ghost rounded-xl"

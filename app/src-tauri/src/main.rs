@@ -44,6 +44,7 @@ impl AppState {
 type CmdResult<T> = Result<T, String>;
 
 fn err(e: anyhow::Error) -> String {
+    tracing::warn!("command failed: {e:#}");
     format!("{e:#}")
 }
 
@@ -273,6 +274,36 @@ fn startup_files() -> Vec<String> {
         .collect()
 }
 
+/// Show the log folder in Explorer.
+#[tauri::command]
+fn open_logs() -> CmdResult<()> {
+    let dir = film_cast::logging::log_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("could not open {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+/// A problem the window ran into (failed command, script error), for the log.
+#[tauri::command]
+fn log_ui(level: String, message: String) {
+    let message: String = message.chars().take(2000).collect();
+    if level == "error" {
+        tracing::error!(target: "film_cast_gui::ui", "{message}");
+    } else {
+        tracing::warn!(target: "film_cast_gui::ui", "{message}");
+    }
+}
+
 #[tauri::command]
 fn server_port(state: State<'_, AppState>) -> Option<u16> {
     state.ctl.as_ref().map(|c| c.port())
@@ -477,12 +508,7 @@ fn current_status(state: State<'_, AppState>) -> Option<StatusDto> {
 // ---------------------------------------------------------------- startup
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "film_cast=info".into()),
-        )
-        .init();
+    film_cast::logging::init("app");
 
     // Our own Tokio runtime, shared with Tauri, so the controller's tasks and
     // the async commands run on the same executor.
@@ -551,12 +577,15 @@ fn main() {
             set_audio,
             set_subtitle,
             current_status,
+            open_logs,
+            log_ui,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the film-cast window");
 
     app.run(move |handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            tracing::info!("window closed, exiting");
             // Stop the TV session and conversion before the process ends.
             if let Some(ctl) = handle.state::<AppState>().ctl.clone() {
                 let _ = tauri::async_runtime::block_on(async move {

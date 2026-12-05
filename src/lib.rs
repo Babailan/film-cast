@@ -6,6 +6,7 @@ pub mod cast;
 pub mod controller;
 pub mod discovery;
 pub mod hls;
+pub mod logging;
 pub mod media;
 pub mod net;
 pub mod plan;
@@ -130,7 +131,12 @@ pub fn locate_gstreamer() -> anyhow::Result<std::path::PathBuf> {
 
 /// Initialise GStreamer once per process.
 pub fn init() -> anyhow::Result<()> {
+    static LOGS: std::sync::Once = std::sync::Once::new();
     gstreamer::init()?;
+    LOGS.call_once(|| {
+        logging::route_gstreamer_logs();
+        tracing::info!("GStreamer {}", gstreamer::version_string());
+    });
     Ok(())
 }
 

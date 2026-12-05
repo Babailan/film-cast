@@ -72,11 +72,12 @@ impl Device {
 ///   Firewall drops them when the Wi-Fi is set to Public and the program has
 ///   no rule for that profile, and some TVs stop answering mDNS for a while.
 pub fn discover(timeout: Duration) -> Result<Vec<Device>> {
+    let started = std::time::Instant::now();
     let scan = std::thread::spawn(scan_subnet);
     let mut devices = match discover_mdns(timeout) {
         Ok(d) => d,
         Err(e) => {
-            tracing::debug!("mDNS discovery failed: {e:#}");
+            tracing::warn!("mDNS discovery failed: {e:#}");
             Vec::new()
         }
     };
@@ -87,6 +88,16 @@ pub fn discover(timeout: Duration) -> Result<Vec<Device>> {
         }
     }
     devices.sort_by_key(|a| a.name.to_lowercase());
+    let list: Vec<String> = devices
+        .iter()
+        .map(|d| format!("{} ({}, {})", d.name, d.addr, d.model))
+        .collect();
+    tracing::info!(
+        "found {} Cast device(s) in {:.1}s: {}",
+        devices.len(),
+        started.elapsed().as_secs_f64(),
+        list.join(", ")
+    );
     Ok(devices)
 }
 

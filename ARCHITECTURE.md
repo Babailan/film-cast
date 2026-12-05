@@ -87,6 +87,15 @@ pulls the stream from there.
    is in the stream, so switching is an `EDIT_TRACKS_INFO`, including from the TV's
    own menu. (`film-cast subs FILE N` still exports a whole track in one pass.)
 
+**Logging** (`src/logging.rs`): `tracing` to the console and to a daily file in
+`%LOCALAPPDATA%\film-cast\logs` (14 kept), written synchronously so nothing is lost on
+exit or crash. GStreamer's warnings and errors are routed into it (repeats thinned out),
+panics are logged with a backtrace, and the window's script errors arrive through the
+`log_ui` command. The controller's monitor (`PlaybackWatch`) logs TV state changes, a
+heartbeat every 60 s (position, conversion lead, data served, memory), positions that
+stop moving while the TV says PLAYING, and long buffering: the clues for problems that
+appear only after a long playback.
+
 Front ends: `film-cast` (CLI, `src/bin/film-cast.rs`) and `film-cast-gui`, the desktop
 app (`app/`). Both drive the same `Controller`.
 
