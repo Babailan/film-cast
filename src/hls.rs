@@ -223,6 +223,8 @@ impl Session {
         let links = Arc::new(Mutex::new(LinkState::default()));
         let seeking = offset > 0.5;
         let actual_start = Arc::new(Mutex::new(if seeking { None } else { Some(0.0) }));
+        // Demuxers stamp the segment that answers a seek with the seek's seqnum.
+        let seek_seqnum = gst::Seqnum::next();
         let text = TextStreams::new(texts);
         let stop = Arc::new(AtomicBool::new(false));
         let pacer = Arc::new(Pacer {
@@ -244,7 +246,7 @@ impl Session {
                     return;
                 };
                 if seeking {
-                    gate_until_seeked(pad, actual_start.clone());
+                    gate_until_seeked(pad, actual_start.clone(), seek_seqnum);
                 }
                 if vod {
                     running_time_is_file_time(pad);
@@ -293,14 +295,16 @@ impl Session {
                 }
                 let pad = pad.clone();
                 std::thread::spawn(move || {
-                    let seek = gst::event::Seek::new(
+                    let seek = gst::event::Seek::builder(
                         1.0,
                         flags,
                         gst::SeekType::Set,
                         gst::ClockTime::from_seconds_f64(offset),
                         gst::SeekType::None,
                         gst::ClockTime::NONE,
-                    );
+                    )
+                    .seqnum(seek_seqnum)
+                    .build();
                     if !pad.send_event(seek) {
                         tracing::error!("demuxer refused to seek to {offset}s");
                     }
@@ -824,7 +828,7 @@ fn collect_subtitles(
 
 /// Drop buffers on `pad` until the seek's flush passes, and record the start
 /// time of the first segment that follows.
-fn gate_until_seeked(pad: &gst::Pad, actual_start: Arc<Mutex<Option<f64>>>) {
+fn gate_until_seeked(pad: &gst::Pad, actual_start: Arc<Mutex<Option<f64>>>, seek: gst::Seqnum) {
     let open = Arc::new(AtomicBool::new(false));
     pad.add_probe(
         gst::PadProbeType::BUFFER
@@ -841,13 +845,15 @@ fn gate_until_seeked(pad: &gst::Pad, actual_start: Arc<Mutex<Option<f64>>>) {
                 }
                 Some(gst::PadProbeData::Event(ev)) => {
                     if let gst::EventView::Segment(s) = ev.view() {
-                        // The pre-seek segment starts at 0; the first one past
-                        // it is the seek result.
+                        // The seek's answer carries its seqnum. It can start at
+                        // 0 too (a key-unit seek snapping back to the first
+                        // keyframe), so a start past 0 is only a fallback for
+                        // demuxers that don't pass the seqnum on.
                         let start = s
                             .segment()
                             .downcast_ref::<gst::ClockTime>()
                             .and_then(|seg| seg.start())
-                            .filter(|t| !t.is_zero());
+                            .filter(|t| ev.seqnum() == seek || !t.is_zero());
                         if let Some(start) = start {
                             open.store(true, Ordering::SeqCst);
                             actual_start
