@@ -281,6 +281,46 @@ pub(crate) fn track_id(init: &[u8]) -> Option<u32> {
     })
 }
 
+/// Whether the first sample of an fMP4 media segment is a sync sample
+/// (keyframe), from `trun` first-sample or per-sample flags, else `tfhd`
+/// default flags. `None` if the segment says nothing.
+pub(crate) fn starts_with_sync(seg: &[u8]) -> Option<bool> {
+    let trun = find_box(seg, &[b"moof", b"traf", b"trun"])?;
+    let tr_flags = be_u32(trun.get(0..4)?) & 0x00ff_ffff;
+    let mut o = 8;
+    if tr_flags & 0x1 != 0 {
+        o += 4; // data offset
+    }
+    let flags = if tr_flags & 0x4 != 0 {
+        Some(be_u32(trun.get(o..o + 4)?))
+    } else if tr_flags & 0x400 != 0 {
+        let mut p = o;
+        if tr_flags & 0x100 != 0 {
+            p += 4;
+        }
+        if tr_flags & 0x200 != 0 {
+            p += 4;
+        }
+        Some(be_u32(trun.get(p..p + 4)?))
+    } else {
+        let tfhd = find_box(seg, &[b"moof", b"traf", b"tfhd"])?;
+        let f = be_u32(tfhd.get(0..4)?) & 0x00ff_ffff;
+        let mut p = 8;
+        for (bit, len) in [(0x1, 8), (0x2, 4), (0x8, 4), (0x10, 4)] {
+            if f & bit != 0 {
+                p += len;
+            }
+        }
+        if f & 0x20 != 0 {
+            Some(be_u32(tfhd.get(p..p + 4)?))
+        } else {
+            None
+        }
+    };
+    // sample_is_non_sync_sample
+    flags.map(|f| f & 0x0001_0000 == 0)
+}
+
 /// Decode time (`tfdt`) of the first fragment in an fMP4 media segment, in
 /// timescale units.
 pub(crate) fn decode_time(seg: &[u8]) -> Option<u64> {

@@ -47,9 +47,13 @@ pulls the stream from there.
    a time, cutting video and audio into ~1 s chunks whose decode times are
    positions in the file (each segment event is rebased so running time equals
    stream time); a segment is the chunks that start inside its 2 s. When the TV
-   asks for a segment out of order (it jumped past its buffer), the run restarts
-   at the keyframe before it, and that segment carries everything from the
-   keyframe on, so playback starts at exactly the requested time. Shaka reads
+   asks for a segment out of order (it jumped past its buffer), that segment
+   carries everything from the keyframe before it, so playback starts at exactly
+   the requested time. The run restarts at that keyframe only when it cannot
+   produce the segment: before its start, or more than 20 s past what it has
+   converted, unless the rendition is just continuing its buffer. (After a seek
+   a Google TV asks for audio and video at different places, keeping what it
+   still has of one; restarting for each made them chase each other.) Shaka reads
    segment 0 when it loads a stream, only for its timestamp; that is answered
    with a bare `moof` instead of a restart. Transcoded runs seek to the exact time
    (`ACCURATE`) and start with a keyframe. `FILM_CAST_STREAM=event` (or an unknown
