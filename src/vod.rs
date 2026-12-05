@@ -1,4 +1,4 @@
-//! A full-length VOD stream, converted on demand.
+//! A full-length VOD stream, converted just in time, kept in memory only.
 //!
 //! The TV gets playlists that list the whole file from the start: 2 s video
 //! and audio segments (`v_NNNNN.m4s`, `a_NNNNN.m4s`) and 6 s subtitle chunks,
@@ -6,10 +6,14 @@
 //! ordinary film: it can seek anywhere, as often as it likes, with its own
 //! remote, and no live edge holds it back.
 //!
-//! Behind the playlists runs one conversion at a time (an [`hls::Session`] in
-//! [`Mode::Vod`], a "run"), which cuts video and audio into ~1 s chunks whose
-//! decode times are positions in the file. A segment is the chunks that start
-//! inside its 2 s, read off the run's output when the TV asks for it.
+//! Behind the playlists runs one conversion at a time (an [`Session`] in
+//! [`Mode::Vod`], a "run"), which cuts video and audio into ~1 s CMAF chunks
+//! whose decode times are positions in the file. The chunks stay in memory
+//! ([`MemTrack`]); nothing is written to disk. A segment is the chunks that
+//! start inside its 2 s. The run converts only a few seconds past the
+//! furthest segment the TV has asked for, and drops chunks once they are sent,
+//! so memory holds a few seconds of video, whatever the length of the film.
+//! The TV keeps its own buffer.
 //!
 //! Copied video can only be decoded from a keyframe, and those can be 10 s
 //! apart, so most segments start between keyframes. That is fine while the
@@ -18,16 +22,17 @@
 //! that segment then carries everything from the keyframe on: the TV decodes
 //! from there and starts at exactly the time it asked for.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
-use crate::hls::{AUDIO_PL, AHEAD_SECS, MASTER, Mode, Session, SessionState, VIDEO_PL};
+use crate::hls::{AUDIO_PL, MASTER, Mode, STARTUP_STALL, Session, SessionState, VIDEO_PL};
 use crate::media::MediaInfo;
-use crate::plan::StreamPlan;
+use crate::plan::{StreamPlan, VideoAction};
 use crate::subtitles::{RawCue, finish_cues};
 use crate::textstream::{self, TextSource, TextTrack};
 
@@ -35,9 +40,13 @@ use crate::textstream::{self, TextSource, TextTrack};
 pub const SEGMENT_SECS: f64 = 2.0;
 /// Length of a subtitle segment, seconds.
 const TEXT_SECS: f64 = textstream::CHUNK_SECS;
+/// How far past the furthest requested segment a run converts, so the next
+/// one is ready when the TV asks: remuxing is near instant, encoding is not.
+const LOOKAHEAD_COPY_SECS: f64 = 5.0;
+const LOOKAHEAD_TRANSCODE_SECS: f64 = 10.0;
 /// A segment this far past what the current run has produced is a jump, not
 /// the next one to wait for: the run restarts there.
-const FAR_SECS: f64 = 20.0;
+const FAR_SECS: f64 = 8.0;
 /// How long a request waits for its segment to be converted.
 const SEGMENT_WAIT: Duration = Duration::from_secs(25);
 /// How long a subtitle request waits for the demuxer to pass its chunk.
@@ -48,51 +57,157 @@ const TEXT_SETTLE_SECS: f64 = 2.0;
 const VIDEO_INIT: &str = "v_init.mp4";
 const AUDIO_INIT: &str = "a_init.mp4";
 
-/// A chunk a run has written.
+/// A CMAF chunk (`moof` + `mdat`) in memory.
 struct Chunk {
     /// Decode time of its first sample, file time.
     t: f64,
     /// Whether a decoder can start with it (always true for audio).
     key: bool,
-    name: String,
+    data: Arc<Vec<u8>>,
 }
 
-/// Chunks a run has written for one rendition.
 #[derive(Default)]
-struct ChunkIndex {
+struct MemInner {
+    /// Bytes of a box not complete yet.
+    pending: Vec<u8>,
+    init_buf: Vec<u8>,
+    init: Option<Arc<Vec<u8>>>,
     timescale: u64,
-    listed: usize,
-    chunks: Vec<Chunk>,
+    /// Boxes of the chunk being assembled.
+    current: Vec<u8>,
+    chunks: VecDeque<Chunk>,
+    held_bytes: usize,
 }
 
-impl ChunkIndex {
-    /// Pick up the chunks the sink has finished since the last call (it lists
-    /// a chunk in its playlist once the file is complete).
-    fn refresh(&mut self, dir: &Path, prefix: &str) {
-        if self.timescale == 0 {
-            let init = std::fs::read(dir.join(format!("{prefix}_init00000.mp4")));
-            match init.ok().and_then(|b| textstream::timescale(&b)) {
-                Some(t) => self.timescale = t,
-                None => return,
+/// The muxer output of one rendition of a run, kept in memory: the init
+/// segment and the chunks not sent yet.
+pub(crate) struct MemTrack {
+    video: bool,
+    inner: Mutex<MemInner>,
+    finished: AtomicBool,
+}
+
+impl MemTrack {
+    pub(crate) fn new(video: bool) -> Arc<MemTrack> {
+        Arc::new(MemTrack {
+            video,
+            inner: Mutex::default(),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    /// Muxer output, in whatever pieces it comes: split into boxes, the init
+    /// segment (`ftyp` + `moov`) and chunks (`styp`? `moof` `mdat`).
+    pub(crate) fn push(&self, data: &[u8]) {
+        let mut m = self.inner.lock().unwrap();
+        m.pending.extend_from_slice(data);
+        loop {
+            let p = &m.pending;
+            if p.len() < 8 {
+                break;
             }
+            let (header, size) = match u32::from_be_bytes(p[0..4].try_into().unwrap()) {
+                1 if p.len() >= 16 => (16, u64::from_be_bytes(p[8..16].try_into().unwrap()) as usize),
+                1 => break,
+                0 => break, // "to the end": only known at the end
+                s => (8, s as usize),
+            };
+            if size < header {
+                tracing::warn!("muxer output is not ISO BMFF; dropping {} bytes", p.len());
+                m.pending.clear();
+                break;
+            }
+            if p.len() < size {
+                break;
+            }
+            let bx: Vec<u8> = m.pending.drain(..size).collect();
+            self.take_box(&mut m, bx);
         }
-        let Ok(playlist) = std::fs::read_to_string(dir.join(format!("{prefix}.m3u8"))) else {
-            return;
+    }
+
+    fn take_box(&self, m: &mut MemInner, bx: Vec<u8>) {
+        match &bx[4..8] {
+            b"ftyp" => m.init_buf = bx,
+            b"moov" => {
+                m.init_buf.extend_from_slice(&bx);
+                m.timescale = textstream::timescale(&m.init_buf).unwrap_or(0);
+                m.init = Some(Arc::new(std::mem::take(&mut m.init_buf)));
+            }
+            b"mdat" => {
+                m.current.extend_from_slice(&bx);
+                let data = std::mem::take(&mut m.current);
+                let Some(t) = textstream::decode_time(&data).filter(|_| m.timescale > 0) else {
+                    tracing::warn!("muxer chunk without a decode time; dropped");
+                    return;
+                };
+                let key = !self.video || textstream::starts_with_sync(&data).unwrap_or(false);
+                m.held_bytes += data.len();
+                m.chunks.push_back(Chunk {
+                    t: t as f64 / m.timescale as f64,
+                    key,
+                    data: Arc::new(data),
+                });
+            }
+            _ => m.current.extend_from_slice(&bx), // styp, moof, prft, …
+        }
+    }
+
+    /// The muxer is done (end of the file).
+    pub(crate) fn finish(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn init(&self) -> Option<Arc<Vec<u8>>> {
+        self.inner.lock().unwrap().init.clone()
+    }
+
+    /// Decode time of the newest chunk.
+    pub(crate) fn last_time(&self) -> Option<f64> {
+        self.inner.lock().unwrap().chunks.back().map(|c| c.t)
+    }
+
+    /// Bytes held in memory.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.inner.lock().unwrap().held_bytes
+    }
+
+    /// Segment `[start, hi)` once all its chunks are there: the chunks that
+    /// start in it, and with `lead_in` also those back to the last keyframe
+    /// at or before `start` (`None` for `start`: from the oldest chunk held).
+    /// `Ok(None)` while incomplete; `Err(())` if the chunks it needs are gone.
+    fn segment(&self, start: Option<f64>, hi: f64, lead_in: bool) -> Result<Option<Vec<u8>>, ()> {
+        let m = self.inner.lock().unwrap();
+        let done = self.finished.load(Ordering::Relaxed);
+        if !done && !m.chunks.back().is_some_and(|c| c.t >= hi) {
+            return Ok(None);
+        }
+        let lo = match start {
+            None => f64::NEG_INFINITY,
+            Some(s) if lead_in => match m.chunks.iter().rev().find(|c| c.key && c.t <= s + 0.001) {
+                Some(c) => c.t,
+                None => return Err(()),
+            },
+            Some(s) => s,
         };
-        let names: Vec<&str> = playlist
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        for name in names.iter().skip(self.listed) {
-            let Ok(bytes) = std::fs::read(dir.join(name)) else { break };
-            let Some(t) = textstream::decode_time(&bytes) else { break };
-            self.chunks.push(Chunk {
-                t: t as f64 / self.timescale as f64,
-                key: prefix != "v" || textstream::starts_with_sync(&bytes).unwrap_or(false),
-                name: name.to_string(),
-            });
-            self.listed += 1;
+        let mut out = Vec::new();
+        for c in m.chunks.iter().filter(|c| c.t >= lo && c.t < hi) {
+            out.extend_from_slice(&c.data);
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether a keyframe chunk at or before `t` is still held.
+    fn has_key_before(&self, t: f64) -> bool {
+        let m = self.inner.lock().unwrap();
+        m.chunks.iter().any(|c| c.key && c.t <= t + 0.001)
+    }
+
+    /// Drop chunks that start before `t` (sent).
+    fn drop_before(&self, t: f64) {
+        let mut m = self.inner.lock().unwrap();
+        while m.chunks.front().is_some_and(|c| c.t < t - 0.001) {
+            let c = m.chunks.pop_front().unwrap();
+            m.held_bytes -= c.data.len();
         }
     }
 }
@@ -103,63 +218,30 @@ struct Run {
     n: u64,
     session: Arc<Session>,
     first: u64,
-    video: Mutex<ChunkIndex>,
-    audio: Mutex<ChunkIndex>,
 }
 
 impl Run {
-    /// Files making up segment `seg` (of `count`) of one rendition, once
-    /// they are all written: the chunks that start in its 2 s. With
-    /// `lead_in`, and always for the run's first segment, it also takes the
-    /// chunks back to the last keyframe at or before its start, so a decoder
-    /// that has nothing before it can start there.
-    fn segment_files(
-        &self,
-        video: bool,
-        seg: u64,
-        count: u64,
-        lead_in: bool,
-    ) -> Option<Vec<PathBuf>> {
-        let (index, prefix) = if video {
-            (&self.video, "v")
-        } else {
-            (&self.audio, "a")
-        };
-        let mut index = index.lock().unwrap();
-        index.refresh(&self.session.dir, prefix);
-        let start = seg as f64 * SEGMENT_SECS;
-        let lo = if seg == self.first {
-            f64::NEG_INFINITY
-        } else if lead_in {
-            index
-                .chunks
-                .iter()
-                .filter(|c| c.key && c.t <= start + 0.001)
-                .map(|c| c.t)
-                .next_back()
-                .unwrap_or(f64::NEG_INFINITY)
-        } else {
-            start
-        };
-        let hi = if seg + 1 >= count {
-            f64::INFINITY
-        } else {
-            (seg + 1) as f64 * SEGMENT_SECS
-        };
-        let complete = self.session.eos() || index.chunks.last().is_some_and(|c| c.t >= hi);
-        complete.then(|| {
-            index
-                .chunks
-                .iter()
-                .filter(|c| c.t >= lo && c.t < hi)
-                .map(|c| self.session.dir.join(&c.name))
-                .collect()
-        })
+    fn track(&self, video: bool) -> Option<Arc<MemTrack>> {
+        self.session.mem(video)
     }
 
-    /// File time up to which this run has converted.
+    /// File time up to which this run has converted (every rendition).
     fn produced_until(&self) -> f64 {
-        self.session.start_time() + self.session.produced_secs()
+        [true, false]
+            .into_iter()
+            .filter_map(|v| self.track(v))
+            .map(|t| t.last_time().unwrap_or(self.first as f64 * SEGMENT_SECS))
+            .fold(f64::INFINITY, f64::min)
+            .min(f64::MAX)
+    }
+
+    fn held_mb(&self) -> f64 {
+        [true, false]
+            .into_iter()
+            .filter_map(|v| self.track(v))
+            .map(|t| t.held_bytes())
+            .sum::<usize>() as f64
+            / 1_048_576.0
     }
 }
 
@@ -173,21 +255,20 @@ struct Requests {
 
 pub struct VodSession {
     pub id: String,
-    pub dir: PathBuf,
     pub plan: StreamPlan,
     media: MediaInfo,
+    root: PathBuf,
     texts: Vec<TextTrack>,
     duration: f64,
+    lookahead: f64,
     run: Mutex<Arc<Run>>,
     /// Held while a run is being replaced.
     switching: tokio::sync::Mutex<()>,
     last: Mutex<Requests>,
     /// Whether any media segment has been served yet.
-    played: std::sync::atomic::AtomicBool,
+    played: AtomicBool,
     master: Mutex<Option<String>>,
-    /// TV position (file time), as `f64` bits.
-    player: AtomicU64,
-    /// End of the furthest segment requested from the current run, `f64` bits.
+    /// End of the furthest segment asked for from the current run, `f64` bits.
     wanted: AtomicU64,
     /// Subtitle samples collected by earlier runs, per track.
     old_cues: Mutex<Vec<Vec<RawCue>>>,
@@ -222,30 +303,33 @@ impl VodSession {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let dir = root.join(&id);
-        std::fs::create_dir_all(&dir)?;
+        let lookahead = match plan.video {
+            Some(VideoAction::TranscodeH264 { .. }) => LOOKAHEAD_TRANSCODE_SECS,
+            _ => LOOKAHEAD_COPY_SECS,
+        };
         let first = segment_at(offset.clamp(0.0, duration));
-        let run = start_run(media, plan, &dir, &texts, first)?;
+        let run = start_run(media, plan, root, &texts, first, lookahead)?;
         tracing::info!(
             id = %id,
-            "VOD stream: {} segments of {SEGMENT_SECS}s, starting with segment {first}",
+            "VOD stream: {} segments of {SEGMENT_SECS}s, starting with segment {first}; \
+             converted {lookahead}s ahead of requests, in memory",
             segment_count(duration)
         );
         Ok(Arc::new(VodSession {
             id,
-            dir,
             plan: plan.clone(),
             media: media.clone(),
+            root: root.to_path_buf(),
             old_cues: Mutex::new(vec![Vec::new(); texts.len()]),
             texts,
             duration,
+            lookahead,
             run: Mutex::new(run),
             switching: tokio::sync::Mutex::new(()),
             last: Mutex::default(),
-            played: Default::default(),
+            played: AtomicBool::new(false),
             master: Mutex::new(None),
-            player: AtomicU64::new(offset.to_bits()),
-            wanted: AtomicU64::new(0f64.to_bits()),
+            wanted: AtomicU64::new(((first + 1) as f64 * SEGMENT_SECS).to_bits()),
             covered: Mutex::default(),
         }))
     }
@@ -258,13 +342,42 @@ impl VodSession {
         segment_count(self.duration)
     }
 
-    /// Wait until the first segments are converted, then build the master
-    /// playlist from the negotiated formats.
-    pub async fn wait_ready(&self, min_secs: f64, timeout: Duration) -> Result<()> {
+    /// Wait until the first segment of every rendition is converted, then
+    /// build the master playlist from the negotiated formats.
+    pub async fn wait_ready(&self, _min_secs: f64, timeout: Duration) -> Result<()> {
+        let started = Instant::now();
         let run = self.current();
-        run.session.wait_ready(min_secs, timeout).await?;
-        *self.master.lock().unwrap() = Some(run.session.master_playlist()?);
-        Ok(())
+        let count = self.segments();
+        loop {
+            if let Some(e) = run.session.state().error {
+                bail!("conversion failed: {e}");
+            }
+            let ready = [true, false].into_iter().all(|v| match run.track(v) {
+                None => true,
+                Some(t) => {
+                    t.init().is_some()
+                        && matches!(
+                            t.segment(None, segment_end(run.first, count), false),
+                            Ok(Some(_))
+                        )
+                }
+            });
+            if ready {
+                *self.master.lock().unwrap() = Some(run.session.master_playlist()?);
+                return Ok(());
+            }
+            let nothing = [true, false]
+                .into_iter()
+                .filter_map(|v| run.track(v))
+                .all(|t| t.init().is_none());
+            if started.elapsed() > STARTUP_STALL && nothing {
+                return Err(crate::hls::StreamStalled.into());
+            }
+            if started.elapsed() > timeout {
+                bail!("conversion is too slow: no playable segment after {}s", timeout.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Player time and file time are the same in this stream.
@@ -277,24 +390,26 @@ impl VodSession {
         self.current().produced_until()
     }
 
+    /// Converted video and audio held in memory, MB.
+    pub fn held_mb(&self) -> f64 {
+        self.current().held_mb()
+    }
+
     pub fn state(&self) -> SessionState {
         self.current().session.state()
     }
 
-    /// The TV is at `secs` (file time).
-    pub fn set_player_position(&self, secs: f64) {
-        store_f64(&self.player, secs);
-        self.pace(&self.current());
-    }
+    /// Conversion follows the TV's requests, not its position.
+    pub fn set_player_position(&self, _secs: f64) {}
 
-    /// Let the run convert up to [`AHEAD_SECS`] past what the TV plays or has
-    /// asked for, whichever is further.
-    fn pace(&self, run: &Run) {
-        let start = run.first as f64 * SEGMENT_SECS;
-        let player = load_f64(&self.player);
-        let wanted = load_f64(&self.wanted);
-        let base = if player >= start { player.max(wanted) } else { wanted };
-        run.session.set_pace_limit(base.max(start) + AHEAD_SECS);
+    /// Ask for conversion up to at least `secs` (file time).
+    fn want(&self, run: &Run, secs: f64) {
+        if secs > load_f64(&self.wanted) {
+            store_f64(&self.wanted, secs);
+        }
+        let floor = (run.first + 1) as f64 * SEGMENT_SECS;
+        run.session
+            .set_pace_limit(load_f64(&self.wanted).max(floor) + self.lookahead);
     }
 
     /// Contents of `name`, or `None` if there is no such file. `probe`: the
@@ -310,8 +425,8 @@ impl VodSession {
             MASTER => self.master.lock().unwrap().clone().map(String::into_bytes),
             VIDEO_PL => Some(self.media_playlist("v", VIDEO_INIT).into_bytes()),
             AUDIO_PL => Some(self.media_playlist("a", AUDIO_INIT).into_bytes()),
-            VIDEO_INIT => self.init("v").await?,
-            AUDIO_INIT => self.init("a").await?,
+            VIDEO_INIT => self.init(true).await?.map(|b| b.to_vec()),
+            AUDIO_INIT => self.init(false).await?.map(|b| b.to_vec()),
             _ => {
                 if let Some(n) = numbered("v_", ".m4s") {
                     self.segment(true, n, probe).await?
@@ -347,40 +462,46 @@ impl VodSession {
         p
     }
 
-    async fn init(&self, prefix: &str) -> Result<Option<Vec<u8>>> {
+    async fn init(&self, video: bool) -> Result<Option<Arc<Vec<u8>>>> {
         let deadline = Instant::now() + SEGMENT_WAIT;
         loop {
             let run = self.current();
-            if let Ok(bytes) =
-                tokio::fs::read(run.session.dir.join(format!("{prefix}_init00000.mp4"))).await
-            {
-                return Ok(Some(bytes));
+            let Some(track) = run.track(video) else {
+                return Ok(None);
+            };
+            if let Some(init) = track.init() {
+                return Ok(Some(init));
             }
             if let Some(e) = run.session.state().error {
                 bail!("conversion failed: {e}");
             }
             if Instant::now() > deadline {
-                bail!("no {prefix} init segment after {}s", SEGMENT_WAIT.as_secs());
+                bail!("no init segment after {}s", SEGMENT_WAIT.as_secs());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Whether the TV asking for `seg` means it jumped somewhere the current
-    /// run cannot serve from a keyframe.
-    ///
-    /// Only what the run cannot produce counts: a segment before its start,
-    /// or far past what it has converted. Anything else is served from the
-    /// run, with a lead-in when out of order. (After a seek the TV may ask for
-    /// audio and video at different places, keeping what it still has of one;
-    /// restarting for each would make the two chase each other.)
+    /// Whether the TV asking for `seg` means it went somewhere the current run
+    /// cannot serve: before its start, or past what it has converted and not
+    /// just the next segment, or back to chunks already sent and dropped.
+    /// (After a seek the TV may ask for audio and video at different places,
+    /// keeping what it still has of one; restarting for each would make the
+    /// two chase each other, hence "continues".)
     fn is_jump(&self, run: &Run, video: bool, seg: u64) -> bool {
         if seg < run.first {
             return true;
         }
-        seg != run.first
-            && !self.continues(video, seg)
-            && seg as f64 * SEGMENT_SECS > run.produced_until() + FAR_SECS
+        if seg == run.first || self.continues(video, seg) {
+            return false;
+        }
+        let start = seg as f64 * SEGMENT_SECS;
+        if start > run.produced_until() + FAR_SECS {
+            return true;
+        }
+        // Out of order within reach: needs the keyframe before it.
+        let produced = run.track(video).and_then(|t| t.last_time()).unwrap_or(0.0);
+        start <= produced && !run.track(video).is_some_and(|t| t.has_key_before(start))
     }
 
     /// Whether the TV asks for the segment after (or again) the one it last
@@ -406,6 +527,7 @@ impl VodSession {
         if seg >= count {
             return Ok(None);
         }
+        let kind = if video { "video" } else { "audio" };
         let asked = Instant::now();
         let deadline = asked + SEGMENT_WAIT;
         let mut restarted = false;
@@ -418,6 +540,9 @@ impl VodSession {
             if let Some(e) = run.session.state().error {
                 bail!("conversion failed: {e}");
             }
+            let Some(track) = run.track(video) else {
+                return Ok(None);
+            };
             if self.is_jump(&run, video, seg) {
                 if probe {
                     // Not worth a restart: the player only wants the time.
@@ -431,70 +556,80 @@ impl VodSession {
                 restarted = true;
                 continue;
             }
-            let end = (seg + 1) as f64 * SEGMENT_SECS;
-            if end > load_f64(&self.wanted) {
-                store_f64(&self.wanted, end);
-                self.pace(&run);
-            }
+            let hi = segment_end(seg, count);
+            self.want(&run, hi);
             let in_order = self.in_order(&run, video, seg);
-            if let Some(files) = run.segment_files(video, seg, count, !in_order) {
-                let mut bytes = Vec::new();
-                for f in &files {
-                    bytes.extend(tokio::fs::read(f).await?);
-                }
-                if bytes.is_empty() {
-                    return Ok(None); // past the end of the converted file
-                }
-                if !probe {
-                    self.played.store(true, Ordering::Relaxed);
-                    let mut last = self.last.lock().unwrap();
-                    let prev = if video { &mut last.video } else { &mut last.audio };
-                    match *prev {
-                        Some((n, p)) if n == run.n && p == seg => tracing::debug!(
-                            "TV asked for {} segment {seg} again",
-                            if video { "video" } else { "audio" }
-                        ),
-                        Some((n, p)) if !in_order && seg != run.first => tracing::debug!(
-                            "TV asked for {} segment {seg} after {p} (run {n}), now run {}; \
-                             sent from the keyframe before it ({} files)",
-                            if video { "video" } else { "audio" },
-                            run.n,
-                            files.len()
-                        ),
-                        _ => {}
+            let start = (seg != run.first).then_some(seg as f64 * SEGMENT_SECS);
+            match track.segment(start, hi, !in_order) {
+                Ok(Some(bytes)) if bytes.is_empty() => return Ok(None), // past the end
+                Ok(Some(bytes)) => {
+                    if !probe {
+                        self.played.store(true, Ordering::Relaxed);
+                        self.note_served(&run, video, seg, in_order, bytes.len());
+                        // Sent: memory keeps only what comes after it.
+                        track.drop_before(seg as f64 * SEGMENT_SECS);
                     }
-                    *prev = Some((run.n, seg));
+                    let waited = asked.elapsed();
+                    if waited > Duration::from_secs(2) {
+                        tracing::debug!(
+                            "{kind} segment {seg} took {:.1}s to convert",
+                            waited.as_secs_f64()
+                        );
+                    }
+                    return Ok(Some(bytes));
                 }
-                let waited = asked.elapsed();
-                if waited > Duration::from_secs(2) {
-                    tracing::debug!(
-                        "{} segment {seg} took {:.1}s to convert",
-                        if video { "video" } else { "audio" },
-                        waited.as_secs_f64()
-                    );
+                Ok(None) => {}
+                Err(()) => {
+                    // Its chunks were already sent and dropped.
+                    if restarted {
+                        bail!("segment {seg} was superseded by another seek");
+                    }
+                    self.jump_to_anyway(seg, kind).await?;
+                    restarted = true;
+                    continue;
                 }
-                return Ok(Some(bytes));
             }
             if Instant::now() > deadline {
                 bail!(
-                    "segment {seg} not converted after {}s (converted up to {:.1}s)",
+                    "{kind} segment {seg} not converted after {}s (converted up to {:.1}s)",
                     SEGMENT_WAIT.as_secs(),
                     run.produced_until()
                 );
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    fn note_served(&self, run: &Run, video: bool, seg: u64, in_order: bool, bytes: usize) {
+        let kind = if video { "video" } else { "audio" };
+        let mut last = self.last.lock().unwrap();
+        let prev = if video { &mut last.video } else { &mut last.audio };
+        match *prev {
+            Some((n, p)) if n == run.n && p == seg => {
+                tracing::debug!("TV asked for {kind} segment {seg} again")
+            }
+            Some((n, p)) if !in_order && seg != run.first => tracing::debug!(
+                "TV asked for {kind} segment {seg} after {p} (run {n}), now run {}; \
+                 sent from the keyframe before it ({:.1} MB)",
+                run.n,
+                bytes as f64 / 1_048_576.0
+            ),
+            _ => {}
+        }
+        *prev = Some((run.n, seg));
     }
 
     /// A media segment header that only gives segment `seg`'s start time
     /// (players read it to line the stream up with the playlist; Shaka reads
     /// segment 0 when it loads a stream).
     async fn timestamp_only(&self, video: bool, seg: u64) -> Result<Vec<u8>> {
-        let prefix = if video { "v" } else { "a" };
-        let init = self.init(prefix).await?.unwrap_or_default();
+        let init = self.init(video).await?.unwrap_or_default();
         let timescale = textstream::timescale(&init).unwrap_or(90_000);
         let track = textstream::track_id(&init).unwrap_or(1);
-        tracing::debug!("{prefix} segment {seg}: timestamps only");
+        tracing::debug!(
+            "{} segment {seg}: timestamps only",
+            if video { "video" } else { "audio" }
+        );
         let t = (seg as f64 * SEGMENT_SECS * timescale as f64).round() as u64;
         Ok(moof_with_decode_time(track, t))
     }
@@ -505,23 +640,38 @@ impl VodSession {
         if !self.is_jump(&self.current(), video, seg) {
             return Ok(());
         }
+        self.restart_at(seg, if video { "video" } else { "audio" }).await
+    }
+
+    /// Restart conversion at segment `seg` (its chunks are gone), unless
+    /// another request already restarted there.
+    async fn jump_to_anyway(&self, seg: u64, kind: &str) -> Result<()> {
+        let _guard = self.switching.lock().await;
+        if self.current().first == seg {
+            return Ok(());
+        }
+        self.restart_at(seg, kind).await
+    }
+
+    async fn restart_at(&self, seg: u64, kind: &str) -> Result<()> {
         tracing::info!(
-            "TV jumped to {} ({} segment {seg}); converting from there",
-            crate::fmt_time(seg as f64 * SEGMENT_SECS),
-            if video { "video" } else { "audio" }
+            "TV jumped to {} ({kind} segment {seg}); converting from there",
+            crate::fmt_time(seg as f64 * SEGMENT_SECS)
         );
         let started = Instant::now();
-        let (media, plan, dir, texts) = (
+        let (media, plan, root, texts, lookahead) = (
             self.media.clone(),
             self.plan.clone(),
-            self.dir.clone(),
+            self.root.clone(),
             self.texts.clone(),
+            self.lookahead,
         );
-        let run =
-            tokio::task::spawn_blocking(move || start_run(&media, &plan, &dir, &texts, seg))
-                .await??;
+        let run = tokio::task::spawn_blocking(move || {
+            start_run(&media, &plan, &root, &texts, seg, lookahead)
+        })
+        .await??;
         store_f64(&self.wanted, (seg + 1) as f64 * SEGMENT_SECS);
-        self.pace(&run);
+        self.want(&run, 0.0);
         let old = std::mem::replace(&mut *self.run.lock().unwrap(), run);
         self.keep_subtitles_of(&old);
         tracing::debug!(
@@ -583,9 +733,11 @@ impl VodSession {
             TextSource::File(cues) => cues.to_vec(),
             TextSource::Embedded(_) => {
                 let deadline = Instant::now() + TEXT_WAIT;
+                let settled = (b + TEXT_SETTLE_SECS).min(self.duration);
+                // The demuxer has to get past the chunk for its cues.
+                self.want(&self.current(), settled + 0.5);
                 let run = loop {
                     let run = self.current();
-                    let settled = (b + TEXT_SETTLE_SECS).min(self.duration);
                     if self.text_covered(&run, a, settled)
                         || run.session.eos()
                         || Instant::now() > deadline
@@ -604,36 +756,38 @@ impl VodSession {
     }
 }
 
-impl Drop for VodSession {
-    fn drop(&mut self) {
-        // The runs delete their own directories when they stop.
-        let _ = std::fs::remove_dir(&self.dir);
-    }
-}
-
 fn start_run(
     media: &MediaInfo,
     plan: &StreamPlan,
-    dir: &Path,
+    root: &Path,
     texts: &[TextTrack],
     first: u64,
+    lookahead: f64,
 ) -> Result<Arc<Run>> {
     let session = Session::start_with(
         media,
         plan,
-        dir,
+        root,
         first as f64 * SEGMENT_SECS,
         texts.to_vec(),
         Mode::Vod,
     )?;
+    session.set_pace_limit((first + 1) as f64 * SEGMENT_SECS + lookahead);
     static RUNS: AtomicU64 = AtomicU64::new(0);
     Ok(Arc::new(Run {
         n: RUNS.fetch_add(1, Ordering::Relaxed),
         session,
         first,
-        video: Mutex::default(),
-        audio: Mutex::default(),
     }))
+}
+
+/// End of segment `seg` of `count` (the last one runs to the end).
+fn segment_end(seg: u64, count: u64) -> f64 {
+    if seg + 1 >= count {
+        f64::INFINITY
+    } else {
+        (seg + 1) as f64 * SEGMENT_SECS
+    }
 }
 
 fn segment_at(secs: f64) -> u64 {

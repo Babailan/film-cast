@@ -17,7 +17,7 @@ pulls the stream from there.
    Discoverer       transcode        pipeline    │   ▼
                                          │     [HTTP server :42080]
                                          ▼           ▲
-                                   temp dir ─────────┘
+                                    memory ──────────┘
  [cast client] ── TLS :8009, Cast v2 (protobuf frames) ──► LAUNCH CC1AD845,
                                                            LOAD, SEEK, PAUSE…
 ```
@@ -44,14 +44,20 @@ pulls the stream from there.
    The TV gets a **full-length VOD playlist** (`src/vod.rs`): the whole file in 2 s
    segments from the start, `#EXT-X-PLAYLIST-TYPE:VOD` and `#EXT-X-ENDLIST`, so it
    can seek anywhere with its own remote. Behind it runs one conversion ("run") at
-   a time, cutting video and audio into ~1 s chunks whose decode times are
+   a time, converting just in time and writing nothing to disk: each rendition's
+   `cmafmux` output goes to a `fakesink` whose pad probe splits it into boxes in
+   memory (`MemTrack`: `ftyp`+`moov` is the init segment, `moof`+`mdat` a chunk).
+   The run is paced by the TV's requests, held a few seconds past the segment it
+   last asked for (5 s for copied video, 10 s when transcoding), and chunks are
+   dropped once the segment that holds them is sent. The run cuts video and audio
+   into ~1 s chunks whose decode times are
    positions in the file (each segment event is rebased so running time equals
    stream time); a segment is the chunks that start inside its 2 s. When the TV
    asks for a segment out of order (it jumped past its buffer), that segment
    carries everything from the keyframe before it, so playback starts at exactly
    the requested time. The run restarts at that keyframe only when it cannot
-   produce the segment: before its start, or more than 20 s past what it has
-   converted, unless the rendition is just continuing its buffer. (After a seek
+   produce the segment: before its start, more than 8 s past what it has
+   converted, or already dropped, unless the rendition is just continuing its buffer. (After a seek
    a Google TV asks for audio and video at different places, keeping what it
    still has of one; restarting for each made them chase each other.) Shaka reads
    segment 0 when it loads a stream, only for its timestamp; that is answered
@@ -78,9 +84,10 @@ pulls the stream from there.
    `media.tracks` and assigns their ids; `EDIT_TRACKS_INFO` selects one.
 7. **Controller** (`src/controller.rs`) ties it together:
    - **Pacing:** everything is converted on the fly. A pad probe on each demuxer
-     output holds buffers whose timestamp is more than 90 s past the TV's position
-     (`AHEAD_SECS` in `hls.rs`); the monitor moves that limit as the TV reports its
-     position. The file is read and converted at playback speed, never all at once.
+     output holds buffers past a limit. With the VOD playlist the limit follows the
+     TV's requests (see above); in `EVENT` mode it is 90 s past the TV's position
+     (`AHEAD_SECS` in `hls.rs`), moved as the TV reports it, and segments go to a
+     temp directory. The file is read and converted at playback speed, never all at once.
    - **Seeking:** inside the range the TV can seek in, it sends a Cast `SEEK`.
      Otherwise it starts a new session at the target time and LOADs it again.
      The TV's player treats the growing `EVENT` playlist as live, and its live
@@ -136,7 +143,7 @@ receiver app IDs, private namespaces, names or assets are used. Differences:
 |---|---|---|
 | Processes | UI, server, transcoder and analyzer as separate processes over named-pipe IPC | one process; tokio tasks plus GStreamer threads |
 | Receiver | private custom receiver (hls.js) | Google's public Default Media Receiver |
-| Playlist | full VOD playlist up front; each segment transcoded on demand | full VOD playlist up front; conversion restarts at the keyframe before an out-of-order request |
+| Playlist | full VOD playlist up front; each segment transcoded on demand | full VOD playlist up front; converted just in time in memory, restarting at the keyframe before an out-of-order request |
 | Segments | MPEG-TS or fMP4 | fMP4/CMAF only |
 | HW encode | Intel Quick Sync | NVENC, AMF or Quick Sync; x264 fallback |
 

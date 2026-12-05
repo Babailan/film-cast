@@ -27,6 +27,7 @@ use crate::media::{MediaInfo, VideoCodec, is_subtitle_caps};
 use crate::plan::{AudioAction, StreamPlan, VideoAction};
 use crate::subtitles::TextKind;
 use crate::textstream::{self, TextStreams, TextTrack};
+use crate::vod::MemTrack;
 
 pub const TARGET_SEGMENT_SECS: u32 = 4;
 /// Segment length for copied video, cut between the source's keyframes.
@@ -123,6 +124,9 @@ pub struct Session {
     pub plan: StreamPlan,
     pipeline: gst::Pipeline,
     vsink: Option<gst::Element>,
+    /// In [`Mode::Vod`], where the muxers' output goes instead of files.
+    mem_video: Option<Arc<MemTrack>>,
+    mem_audio: Option<Arc<MemTrack>>,
     asink: Option<gst::Element>,
     /// Subtitle renditions, chunked while converting.
     pub text: Arc<TextStreams>,
@@ -168,7 +172,9 @@ impl Session {
                 .as_nanos()
         );
         let dir = root.join(&id);
-        std::fs::create_dir_all(&dir)?;
+        if !vod {
+            std::fs::create_dir_all(&dir)?;
+        }
 
         let pipeline = gst::Pipeline::new();
         let src = make("filesrc")?;
@@ -185,19 +191,28 @@ impl Session {
                 // which may be 10 s apart: 30-50 MB segments of 4K video that
                 // stall the TV's receiver (its subtitles freeze while it
                 // takes one in). Split them into ~2 s CMAF chunks instead.
-                let chunk = if vod {
-                    Some(VOD_CHUNK_SECS)
+                if vod {
+                    memory_sink(&pipeline, MemTrack::new(true))
                 } else {
-                    matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS)
-                };
-                cmaf_sink(&pipeline, &dir, "v", chunk)
+                    let chunk = matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS);
+                    cmaf_sink(&pipeline, &dir, "v", chunk).map(|s| (s, None))
+                }
             })
             .transpose()?;
         let asink = plan
             .audio
             .as_ref()
-            .map(|_| cmaf_sink(&pipeline, &dir, "a", vod.then_some(VOD_CHUNK_SECS)))
+            .map(|_| {
+                if vod {
+                    memory_sink(&pipeline, MemTrack::new(false))
+                } else {
+                    cmaf_sink(&pipeline, &dir, "a", None).map(|s| (s, None))
+                }
+            })
             .transpose()?;
+        let (vsink, mem_video) = vsink.unzip();
+        let (asink, mem_audio) = asink.unzip();
+        let (mem_video, mem_audio) = (mem_video.flatten(), mem_audio.flatten());
 
         let fps = media
             .video
@@ -214,7 +229,7 @@ impl Session {
             limit_ns: AtomicU64::new(0),
             stop: stop.clone(),
         });
-        pacer.set_limit(offset + AHEAD_SECS);
+        pacer.set_limit(offset + if vod { 12.0 } else { AHEAD_SECS });
         {
             let weak = pipeline.downgrade();
             let plan = plan.clone();
@@ -320,6 +335,8 @@ impl Session {
             plan: plan.clone(),
             pipeline,
             vsink,
+            mem_video,
+            mem_audio,
             asink,
             text,
             state,
@@ -352,6 +369,14 @@ impl Session {
 
     /// Seconds of media available in every rendition's playlist.
     pub fn produced_secs(&self) -> f64 {
+        if self.mode == Mode::Vod {
+            let until = [&self.mem_video, &self.mem_audio]
+                .into_iter()
+                .flatten()
+                .map(|m| m.last_time().unwrap_or(self.offset))
+                .fold(f64::INFINITY, f64::min);
+            return if until.is_finite() { (until - self.start_time()).max(0.0) } else { 0.0 };
+        }
         let mut secs = f64::INFINITY;
         if self.vsink.is_some() {
             secs = secs.min(playlist_secs(&self.dir.join(VIDEO_PL)));
@@ -360,6 +385,15 @@ impl Session {
             secs = secs.min(playlist_secs(&self.dir.join(AUDIO_PL)));
         }
         if secs.is_finite() { secs } else { 0.0 }
+    }
+
+    /// The in-memory output of the video (or audio) rendition, in [`Mode::Vod`].
+    pub(crate) fn mem(&self, video: bool) -> Option<Arc<MemTrack>> {
+        if video {
+            self.mem_video.clone()
+        } else {
+            self.mem_audio.clone()
+        }
     }
 
     /// Tell the session where playback is (`rel` seconds into this session's
@@ -538,6 +572,57 @@ fn make(factory: &str) -> Result<gst::Element> {
     gst::ElementFactory::make(factory).build().with_context(|| {
         format!("GStreamer element '{factory}' is missing; install the complete GStreamer runtime")
     })
+}
+
+/// `cmafmux` cutting ~1 s chunks, its output handed to `track` in memory.
+/// A bin with a `sink` pad, like `hlscmafsink`.
+fn memory_sink(
+    pipeline: &gst::Pipeline,
+    track: Arc<MemTrack>,
+) -> Result<(gst::Element, Option<Arc<MemTrack>>)> {
+    let bin = gst::Bin::new();
+    let mux = make("cmafmux")?;
+    mux.set_property(
+        "fragment-duration",
+        gst::ClockTime::from_seconds(TARGET_SEGMENT_SECS as u64),
+    );
+    mux.set_property(
+        "chunk-duration",
+        gst::ClockTime::from_nseconds((VOD_CHUNK_SECS * 1e9) as u64),
+    );
+    let out = make("fakesink")?;
+    out.set_property("sync", false);
+    out.set_property("async", false);
+    bin.add_many([&mux, &out])?;
+    mux.link(&out)?;
+    let pad = out.static_pad("sink").context("fakesink has no sink pad")?;
+    let t = track.clone();
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(b)) => {
+                    if let Ok(map) = b.map_readable() {
+                        t.push(map.as_slice());
+                    }
+                }
+                Some(gst::PadProbeData::BufferList(list)) => {
+                    for b in list.iter() {
+                        if let Ok(map) = b.map_readable() {
+                            t.push(map.as_slice());
+                        }
+                    }
+                }
+                Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Eos => t.finish(),
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    let sink = mux.static_pad("sink").context("cmafmux has no sink pad")?;
+    bin.add_pad(&gst::GhostPad::with_target(&sink)?)?;
+    pipeline.add(&bin)?;
+    Ok((bin.upcast(), Some(track)))
 }
 
 /// `chunk`: also cut segments every this many seconds between keyframes.

@@ -14,8 +14,10 @@ Google Cast built in, from Windows (Linux/macOS should work too).
 - **Seeking** anywhere, also with the TV's own remote, landing on the exact second;
   pause, volume, audio track switching.
 - **Desktop app and CLI.** A library of your videos with thumbnails, a TV picker,
-  and a player bar; or ilm-cast cast from a terminal.
+  and a player bar; or `film-cast cast` from a terminal.
 - No accounts, no cloud: your computer serves the stream to the TV over your LAN.
+- **Nothing written to disk.** Each piece is converted just before the TV asks for it,
+  held in memory for a few seconds and dropped once sent.
 
 How it works is described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
