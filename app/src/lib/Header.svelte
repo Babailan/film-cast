@@ -45,7 +45,7 @@
   <!-- Brand -->
   <div data-tauri-drag-region class="flex items-center gap-2.5">
     <Logo class="pointer-events-none size-7" />
-    <span class="pointer-events-none text-sm font-semibold tracking-tight">film-cast</span>
+    <span class="pointer-events-none text-sm font-semibold tracking-tight">Film Cast</span>
   </div>
 
   <!-- TV picker, centered -->
