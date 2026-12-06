@@ -313,7 +313,7 @@ impl VodSession {
             Some(VideoAction::Transcode { .. }) => LOOKAHEAD_TRANSCODE_SECS,
             _ => LOOKAHEAD_COPY_SECS,
         };
-        let first = segment_at(offset.clamp(0.0, duration));
+        let first = segment_at(offset.clamp(0.0, duration)).min(segment_count(duration) - 1);
         let run = start_run(media, plan, root, &texts, first, lookahead)?;
         tracing::info!(
             id = %id,
@@ -461,7 +461,7 @@ impl VodSession {
             SEGMENT_SECS.ceil() as u32
         );
         for n in 0..count {
-            let len = (self.duration - n as f64 * SEGMENT_SECS).clamp(0.001, SEGMENT_SECS);
+            let len = segment_len(n, count, self.duration);
             p.push_str(&format!("#EXTINF:{len:.3},\n{prefix}_{n:05}.m4s\n"));
         }
         p.push_str("#EXT-X-ENDLIST\n");
@@ -567,7 +567,14 @@ impl VodSession {
             let in_order = self.in_order(&run, video, seg);
             let start = (seg != run.first).then_some(seg as f64 * SEGMENT_SECS);
             match track.segment(start, hi, !in_order) {
-                Ok(Some(bytes)) if bytes.is_empty() => return Ok(None), // past the end
+                Ok(Some(bytes)) if bytes.is_empty() => {
+                    // Conversion finished before this segment of the playlist
+                    // (the file's last frames come earlier, or its end is
+                    // damaged). Not found would stop the TV short of the end
+                    // with an error: give it an empty fragment and let it end.
+                    tracing::debug!("{kind} segment {seg}: past the file's last frame, sent empty");
+                    return self.timestamp_only(video, seg).await.map(Some);
+                }
                 Ok(Some(bytes)) => {
                     if !probe {
                         self.played.store(true, Ordering::Relaxed);
@@ -808,8 +815,29 @@ fn segment_at(secs: f64) -> u64 {
     (secs / SEGMENT_SECS).floor().max(0.0) as u64
 }
 
+/// A tail shorter than this joins the segment before it: no frame may start
+/// in a sliver that short, and the TV fails on an empty last segment.
+const MIN_TAIL_SECS: f64 = 0.5;
+
 fn segment_count(duration: f64) -> u64 {
-    ((duration / SEGMENT_SECS).ceil() as u64).max(1)
+    let full = (duration / SEGMENT_SECS).floor() as u64;
+    let tail = duration - full as f64 * SEGMENT_SECS;
+    if tail >= MIN_TAIL_SECS || full == 0 {
+        full + 1
+    } else {
+        full
+    }
+}
+
+/// Length of segment `n` of `count` in a stream of `duration` (the last one
+/// takes the rest, up to `SEGMENT_SECS + MIN_TAIL_SECS`).
+fn segment_len(n: u64, count: u64, duration: f64) -> f64 {
+    let rest = duration - n as f64 * SEGMENT_SECS;
+    if n + 1 >= count {
+        rest.max(0.001)
+    } else {
+        rest.clamp(0.001, SEGMENT_SECS)
+    }
 }
 
 /// A `moof` with one track fragment that has no samples, decoding at `t`.
@@ -941,6 +969,11 @@ mod tests {
         assert_eq!(text_chunk_name("s2.m3u8"), None);
         assert_eq!(segment_count(10.0), 5);
         assert_eq!(segment_count(10.5), 6);
+        // A sliver at the end joins the last segment.
+        assert_eq!(segment_count(7370.2), 3685);
+        assert_eq!(segment_count(0.2), 1);
+        assert!((segment_len(3684, 3685, 7370.2) - 2.2).abs() < 1e-9);
+        assert!((segment_len(3683, 3685, 7370.2) - 2.0).abs() < 1e-9);
         assert_eq!(segment_at(7.9), 3);
     }
 
