@@ -294,6 +294,11 @@ impl Controller {
         let client = match current.take() {
             Some(pb) if pb.device.id == device.id && pb.client.is_connected() => {
                 self.end_playback(&pb);
+                if pb.client.status().borrow().media_session_id.is_none() {
+                    // The TV may have closed the media receiver: start it again
+                    // (if it still runs, the TV just answers with it).
+                    pb.client.launch_media_receiver().await?;
+                }
                 pb.client.clone()
             }
             old => {
@@ -526,7 +531,10 @@ impl Controller {
                 let sess = session.state();
                 watch.observe(&st, offset + rel.max(0.0), produced - rel, duration, &sess);
                 this.set(|s| {
-                    s.position = offset + rel.max(0.0);
+                    // Stopped, the TV reports 0: keep where it was, to resume there.
+                    if st.player_state != "IDLE" {
+                        s.position = offset + rel.max(0.0);
+                    }
                     s.buffered_until = (offset + produced).min(duration.unwrap_or(f64::MAX));
                     s.player_state = st.player_state.clone();
                     s.volume = st.volume;
@@ -555,12 +563,23 @@ impl Controller {
         })
     }
 
-    pub async fn toggle_pause(&self) -> Result<()> {
+    pub async fn toggle_pause(self: &Arc<Self>) -> Result<()> {
         let cur = self.current.lock().await;
         let Some(pb) = cur.as_ref() else {
             bail!("nothing is playing")
         };
-        let paused = pb.client.status().borrow().player_state == "PAUSED";
+        let st = pb.client.status().borrow().clone();
+        if !st.connected || st.media_session_id.is_none() {
+            // The TV closed the stream (stopped from the TV or its remote):
+            // cast it again from where it was.
+            let status = self.status.borrow().clone();
+            let at = if status.phase == "Finished" { 0.0 } else { status.position };
+            let (device, file, prefs) = (pb.device.clone(), pb.media.path.clone(), pb.prefs.clone());
+            drop(cur);
+            tracing::info!("the TV closed the stream; casting again from {}", crate::fmt_time(at));
+            return self.cast(device, file, at, prefs).await;
+        }
+        let paused = st.player_state == "PAUSED";
         tracing::info!("{} requested", if paused { "resume" } else { "pause" });
         if paused {
             pb.client.play().await
