@@ -22,7 +22,41 @@
     app.selected = path;
     persist();
   }
+
+  function setView(view) {
+    app.view = view;
+    persist();
+  }
 </script>
+
+{#snippet thumbnail(path, iconSize)}
+  {@const thumb = app.thumbs[path]}
+  {#if thumb}
+    <img src={thumb} alt="" class="size-full object-cover" draggable="false" />
+  {:else if thumb === null || app.media[path]?.error}
+    <div class="grid size-full place-items-center text-muted-foreground/50">
+      <Icon name="film" class={iconSize} stroke={1.5} />
+    </div>
+  {:else}
+    <Skeleton class="size-full rounded-none" />
+  {/if}
+{/snippet}
+
+{#snippet badges(m)}
+  {#if m.video}
+    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{resolution(m.video)}</Badge>
+    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.codec}</Badge>
+    {#if m.video.bit_depth > 8}
+      <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.bit_depth}-bit</Badge>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet onTv()}
+  <Badge class="gap-1.5">
+    <span class="size-1.5 animate-pulse rounded-full bg-emerald-500"></span> On TV
+  </Badge>
+{/snippet}
 
 <section class="flex min-w-0 flex-1 flex-col">
   <div class="flex items-center gap-3 px-6 pt-5 pb-1">
@@ -32,6 +66,20 @@
     {/if}
     <div class="flex-1"></div>
     {#if app.files.length}
+      <div class="flex items-center rounded-md border p-0.5" role="group" aria-label="Library view">
+        {#each [["list", "List"], ["grid", "Thumbnails"]] as [view, label] (view)}
+          <Button
+            variant={app.view === view ? "secondary" : "ghost"}
+            size="icon"
+            class="size-7"
+            title={label}
+            aria-pressed={app.view === view}
+            onclick={() => setView(view)}
+          >
+            <Icon name={view} class="size-4" />
+          </Button>
+        {/each}
+      </div>
       <Button variant="ghost" size="sm" onclick={clearFiles}>
         <Icon name="trash" class="size-3.5" /> Clear
       </Button>
@@ -58,13 +106,83 @@
         </div>
       </button>
     </div>
+  {:else if app.view === "list"}
+    <div class="flex-1 overflow-y-auto px-6 pt-2 pb-6">
+      <div class="flex flex-col gap-1">
+        {#each app.files as path (path)}
+          {@const m = app.media[path]}
+          {@const playing = isPlaying(path)}
+          <div
+            role="button"
+            tabindex="0"
+            class="group flex cursor-pointer items-center gap-4 rounded-lg border p-2 pr-3 text-left transition hover:bg-muted/50"
+            class:border-ring={app.selected === path}
+            class:bg-muted={app.selected === path}
+            class:border-transparent={app.selected !== path}
+            onclick={() => select(path)}
+            ondblclick={() => castFile(path)}
+            onkeydown={(e) => e.key === "Enter" && castFile(path)}
+          >
+            <div class="relative aspect-video w-28 shrink-0 overflow-hidden rounded-md bg-muted">
+              {@render thumbnail(path, "size-6")}
+            </div>
+
+            <div class="flex min-w-0 flex-1 flex-col gap-1">
+              <p class="truncate text-sm font-medium" title={path}>{m?.title || fileName(path)}</p>
+              {#if m?.error}
+                <p class="truncate text-xs text-destructive">{m.error}</p>
+              {:else if m}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if playing}{@render onTv()}{/if}
+                  {@render badges(m)}
+                </div>
+              {:else}
+                <Skeleton class="h-4 w-1/3" />
+              {/if}
+            </div>
+
+            <span class="w-16 shrink-0 text-right text-xs text-muted-foreground tabular">
+              {m?.duration ? length(m.duration) : ""}
+            </span>
+            <span class="w-16 shrink-0 text-right text-xs text-muted-foreground tabular">
+              {m ? size(m.size_bytes) : ""}
+            </span>
+
+            <div class="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+              <Button
+                size="icon"
+                class="size-8 rounded-full"
+                title="Cast to TV"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  castFile(path);
+                }}
+              >
+                <Icon name="play" class="size-3.5 translate-x-px" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="size-8 rounded-full hover:bg-destructive hover:text-white"
+                title="Remove from library"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  removeFile(path);
+                }}
+              >
+                <Icon name="x" class="size-3.5" />
+              </Button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
   {:else}
     <!-- pt-2: room for the selected card's ring and hover lift, which a scroll box clips. -->
     <div class="flex-1 overflow-y-auto px-6 pt-2 pb-6">
       <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-5">
         {#each app.files as path (path)}
           {@const m = app.media[path]}
-          {@const thumb = app.thumbs[path]}
           {@const playing = isPlaying(path)}
           <div
             role="button"
@@ -77,15 +195,7 @@
             onkeydown={(e) => e.key === "Enter" && castFile(path)}
           >
             <div class="relative aspect-video overflow-hidden bg-muted">
-              {#if thumb}
-                <img src={thumb} alt="" class="size-full object-cover" draggable="false" />
-              {:else if thumb === null || m?.error}
-                <div class="grid size-full place-items-center text-muted-foreground/50">
-                  <Icon name="film" class="size-10" stroke={1.5} />
-                </div>
-              {:else}
-                <Skeleton class="size-full rounded-none" />
-              {/if}
+              {@render thumbnail(path, "size-10")}
 
               <div class="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent"></div>
 
@@ -95,9 +205,7 @@
                 </Badge>
               {/if}
               {#if playing}
-                <Badge class="absolute top-2 left-2 gap-1.5">
-                  <span class="size-1.5 animate-pulse rounded-full bg-emerald-500"></span> On TV
-                </Badge>
+                <div class="absolute top-2 left-2">{@render onTv()}</div>
               {/if}
 
               <Button
@@ -131,13 +239,7 @@
                 <p class="text-xs text-destructive line-clamp-2">{m.error}</p>
               {:else if m}
                 <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                  {#if m.video}
-                    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{resolution(m.video)}</Badge>
-                    <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.codec}</Badge>
-                    {#if m.video.bit_depth > 8}
-                      <Badge variant="outline" class="h-4 px-1.5 text-[10px]">{m.video.bit_depth}-bit</Badge>
-                    {/if}
-                  {/if}
+                  {@render badges(m)}
                   <span class="ml-auto">{size(m.size_bytes)}</span>
                 </div>
               {:else}
