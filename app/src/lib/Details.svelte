@@ -88,10 +88,12 @@
           <Spinner /> Reading the file…
         </div>
       {:else}
-        <Button class="h-10 w-full" onclick={() => castFile(path)} disabled={app.status?.busy}>
-          <Icon name="cast" class="size-4" />
-          {playing ? "Cast again from the start" : "Cast to TV"}
-        </Button>
+        {#if !playing}
+          <Button class="h-10 w-full" onclick={() => castFile(path)} disabled={app.status?.busy}>
+            <Icon name="cast" class="size-4" />
+            Cast to TV
+          </Button>
+        {/if}
 
         {#if plan}
           <div class="rounded-lg border bg-card p-3 text-sm">
