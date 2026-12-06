@@ -569,22 +569,37 @@ impl Controller {
             bail!("nothing is playing")
         };
         let st = pb.client.status().borrow().clone();
-        if !st.connected || st.media_session_id.is_none() {
-            // The TV closed the stream (stopped from the TV or its remote):
-            // cast it again from where it was.
-            let status = self.status.borrow().clone();
-            let at = if status.phase == "Finished" { 0.0 } else { status.position };
-            let (device, file, prefs) = (pb.device.clone(), pb.media.path.clone(), pb.prefs.clone());
+        let (device, file, prefs) = (pb.device.clone(), pb.media.path.clone(), pb.prefs.clone());
+        let finished = st.idle_reason.as_deref() == Some("FINISHED")
+            || self.status.borrow().phase == "Finished";
+        if !st.connected || st.media_session_id.is_none() || st.player_state == "IDLE" {
+            // Nothing playing on the TV any more: the video ended (start it
+            // over), or the TV closed it or failed (cast again from there).
             drop(cur);
-            tracing::info!("the TV closed the stream; casting again from {}", crate::fmt_time(at));
+            let at = if finished { 0.0 } else { self.status.borrow().position };
+            tracing::info!(
+                "play with nothing on the TV ({}); casting again from {}",
+                if finished { "the video ended" } else { "the TV closed it" },
+                crate::fmt_time(at)
+            );
             return self.cast(device, file, at, prefs).await;
         }
         let paused = st.player_state == "PAUSED";
         tracing::info!("{} requested", if paused { "resume" } else { "pause" });
-        if paused {
+        let result = if paused {
             pb.client.play().await
         } else {
             pb.client.pause().await
+        };
+        drop(cur);
+        match result {
+            // The TV dropped the session without saying so.
+            Err(e) if format!("{e:#}").contains("INVALID_MEDIA_SESSION_ID") => {
+                let at = if finished { 0.0 } else { self.status.borrow().position };
+                tracing::info!("the TV no longer has the video; casting again from {}", crate::fmt_time(at));
+                self.cast(device, file, at, prefs).await
+            }
+            other => other,
         }
     }
 
