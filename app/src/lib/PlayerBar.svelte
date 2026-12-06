@@ -47,7 +47,19 @@
     return (lastShown = p);
   });
 
-  const position = $derived(seekDrag ?? livePosition);
+  // A seek sent to the TV: shown until the TV reports a position near it.
+  let seekTarget = $state(null);
+  let seekSentAt = 0;
+  $effect(() => {
+    if (seekTarget == null || !st) return;
+    const landed = Math.abs((st.position ?? 0) - seekTarget) < 3;
+    if (landed || performance.now() - seekSentAt > 8000) {
+      lastShown = st.position ?? 0;
+      seekTarget = null;
+    }
+  });
+
+  const position = $derived(seekDrag ?? seekTarget ?? livePosition);
   const volume = $derived(volumeDrag ?? st?.volume ?? 0.5);
   const bufferedPct = $derived(duration ? Math.min(100, (st.buffered_until / duration) * 100) : 0);
 
@@ -68,15 +80,63 @@
     else if (app.selected) castFile(app.selected);
   }
 
-  async function commitSeek() {
+  // Seeks wait until the input settles: holding an arrow key or clicking
+  // along the bar sends one seek, to where it ended up.
+  const SEEK_STEP = 5;
+  const SEEK_SETTLE_MS = 500;
+  let seekTimer = null;
+  $effect(() => () => clearTimeout(seekTimer));
+
+  function queueSeek() {
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(sendSeek, SEEK_SETTLE_MS);
+  }
+
+  // A press on the bar ends on any release, even one the slider does not
+  // report (a click on the knob without moving it): otherwise the bar
+  // would hold that time and stop following the TV.
+  $effect(() => {
+    const release = () => seekTouched && queueSeek();
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  });
+
+  async function sendSeek() {
+    seekTimer = null;
     seekTouched = false;
     if (seekDrag == null) return;
     const t = seekDrag;
+    seekDrag = null;
+    // Not moved (a click on the knob): nothing to seek, follow the TV.
+    if (Math.abs(t - livePosition) < 1.5) return;
+    seekTarget = t;
+    seekSentAt = performance.now();
     try {
       await seek(t);
-    } finally {
-      seekDrag = null;
+    } catch {
+      seekTarget = null;
     }
+  }
+
+  // Arrow keys move 5 s at a time.
+  function seekKey(e) {
+    const dir = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+    if (!dir) {
+      // Home, End, Page Up/Down: the slider's own steps. Other keys (Tab,
+      // Space…) do not move it.
+      if (["Home", "End", "PageUp", "PageDown"].includes(e.key)) seekTouched = true;
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (!active || !duration || st?.busy) return;
+    const from = seekDrag ?? seekTarget ?? livePosition;
+    seekDrag = Math.min(Math.max(from + dir * SEEK_STEP, 0), duration);
+    queueSeek();
   }
 
   async function commitVolume() {
@@ -162,9 +222,9 @@
           buffered={bufferedPct}
           disabled={!active || !st?.duration || st?.busy}
           onpointerdown={() => (seekTouched = true)}
-          onkeydown={() => (seekTouched = true)}
+          onkeydowncapture={seekKey}
           onValueChange={(v) => seekTouched && (seekDrag = v)}
-          onValueCommit={commitSeek}
+          onValueCommit={queueSeek}
         />
         <span class="w-14">{active ? time(duration) : "--:--"}</span>
       </div>
