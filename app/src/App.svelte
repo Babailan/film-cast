@@ -6,6 +6,8 @@
   import Library from "./lib/Library.svelte";
   import Details from "./lib/Details.svelte";
   import PlayerBar from "./lib/PlayerBar.svelte";
+  import News from "./lib/News.svelte";
+  import { checkNews } from "./lib/news.svelte.js";
   import Icon from "./lib/Icon.svelte";
   import * as Card from "$lib/components/ui/card/index.js";
   import * as Alert from "$lib/components/ui/alert/index.js";
@@ -14,6 +16,7 @@
 
   onMount(() => {
     init();
+    checkNews().catch(() => {});
     let unlisten;
     getCurrentWebview()
       .onDragDropEvent((e) => {
@@ -47,6 +50,7 @@
 {:else}
   <div class="flex h-full flex-col">
     <Header />
+    <News />
     <div class="flex min-h-0 flex-1">
       <Library />
       <Details />

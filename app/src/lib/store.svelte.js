@@ -18,9 +18,11 @@ export const app = $state({
   /** path → data URL | null (no frame) */
   thumbs: {},
   selected: saved.selected ?? null,
+  /** Library shown as "list" (rows) or "grid" (thumbnail cards). */
+  view: saved.view === "grid" ? "grid" : "list",
   /** path → { audio, subtitle, burn } picked by the user. */
   choices: saved.choices ?? {},
-  options: { forceTranscode: false, noHevc: false, ...(saved.options ?? {}) },
+  options: { forceTranscode: false, noHevc: false, checkNews: true, ...(saved.options ?? {}) },
   /** StatusDto from the controller. */
   status: null,
   toasts: [],
@@ -34,6 +36,7 @@ export function persist() {
       deviceId: app.deviceId,
       files: app.files,
       selected: app.selected,
+      view: app.view,
       choices: app.choices,
       options: app.options,
     }),

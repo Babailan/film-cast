@@ -123,6 +123,43 @@ switching tracks is instant, from film-cast or from the TV's own menu.
 
 If the TV rejects a copied HEVC stream, film-cast automatically retries with H.264.
 
+## Updates and announcements
+
+At start-up (at most every 12 hours) the desktop app reads two things from GitHub,
+and shows a banner under the top bar for what applies:
+
+- the [latest release](https://github.com/Babailan/film-cast/releases/latest): if its
+  tag (`v0.2.0`) is newer than the app, "Film Cast 0.2.0 is out" with a Download button;
+- [`announcements.json`](announcements.json) on `master`, for any other news.
+
+Each notice can be dismissed and does not come back. No server of our own is involved,
+but GitHub sees the request (your IP address); turn it off under **Advanced → Check for
+updates and news**.
+
+To post an announcement, edit `announcements.json` on `master`:
+
+```json
+{
+  "announcements": [
+    {
+      "id": "2026-12-hevc-fix",
+      "message": "HEVC on some Sony TVs stutters in 0.1.0; 0.1.1 fixes it.",
+      "level": "warning",
+      "link": "https://github.com/Babailan/film-cast/releases/latest",
+      "link_text": "Get 0.1.1",
+      "until": "2027-01-31",
+      "max_version": "0.1.0"
+    }
+  ]
+}
+```
+
+`id` and `message` are required; a new `id` shows again to everyone who dismissed an
+older one. `level` is `info` (default) or `warning`. `link` must start with
+`https://github.com/Babailan/film-cast/` (the app opens nothing else). `from` / `until`
+(dates, `YYYY-MM-DD`) and `min_version` / `max_version` limit who sees it. Raw GitHub
+files are cached for a few minutes, and the app checks at most every 12 hours.
+
 ## Troubleshooting
 
 - **Log files:** every run writes to `%LOCALAPPDATA%\film-cast\logs`

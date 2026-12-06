@@ -8,6 +8,7 @@
   import * as Alert from "$lib/components/ui/alert/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import * as Collapsible from "$lib/components/ui/collapsible/index.js";
+  import { checkNews } from "./news.svelte.js";
 
   const path = $derived(app.selected);
   const m = $derived(path ? app.media[path] : null);
@@ -220,6 +221,20 @@
               class="mt-0.5"
               checked={app.options.noHevc}
               onCheckedChange={(v) => option("noHevc", v)}
+            />
+          </label>
+          <label class="flex cursor-pointer items-start justify-between gap-3">
+            <span>
+              Check for updates and news
+              <span class="block text-xs text-muted-foreground">Reads the latest release and announcements from GitHub at start-up.</span>
+            </span>
+            <Switch
+              class="mt-0.5"
+              checked={app.options.checkNews !== false}
+              onCheckedChange={(v) => {
+                option("checkNews", v);
+                checkNews().catch(() => {});
+              }}
             />
           </label>
         </Collapsible.Content>
