@@ -135,6 +135,10 @@ and shows a banner under the top bar for what applies:
   tag (`v0.2.0`) is newer than the app, "Film Cast 0.2.0 is out" with a Download button;
 - [`announcements.json`](announcements.json) on `master`, for any other news.
 
+An installed copy (not the zip) updates itself: it downloads the new installer in the
+background, checks its signature, and **Restart and update** installs it (Windows asks
+for permission once) and starts the new version.
+
 Each notice can be dismissed and does not come back. No server of our own is involved,
 but GitHub sees the request (your IP address); turn it off under **Advanced → Check for
 updates and news**.
@@ -162,6 +166,18 @@ older one. `level` is `info` (default) or `warning`. `link` must start with
 `https://github.com/Babailan/film-cast/` (the app opens nothing else). `from` / `until`
 (dates, `YYYY-MM-DD`) and `min_version` / `max_version` limit who sees it. Raw GitHub
 files are cached for a few minutes, and the app checks at most every 12 hours.
+
+### Signing releases
+
+The app installs only an installer signed with the project's update key.
+`package.ps1` signs `film-cast-setup-<version>.exe` (writing `.exe.sig`) with the
+private key in `%USERPROFILE%\.film-cast\update-signing-key.pem` (or
+`FILM_CAST_UPDATE_KEY`); upload both files to the release. Keep the key secret and
+backed up: without it, installed copies can't update themselves and users have to
+download the next version by hand. The public key is in `app/src-tauri/src/update.rs`;
+`node scripts/update-signing.mjs keygen` makes a new pair. To try an update without
+publishing, serve `v<version>/film-cast-setup-<version>.exe` and its `.sig` over HTTP
+and start the app with `FILM_CAST_UPDATE_URL=http://127.0.0.1:<port>`.
 
 ## Troubleshooting
 
