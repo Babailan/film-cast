@@ -1,6 +1,6 @@
 [package]
 name = "film-cast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Cast local video files to Google Cast devices with on-the-fly HLS conversion"
 license = "MIT"
