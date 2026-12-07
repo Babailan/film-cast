@@ -1,6 +1,20 @@
 <script>
-  import { app, choice, setAudio, setSubtitle, setBurn, castFile, isPlaying, planFor, persist } from "./store.svelte.js";
-  import { length, resolution, size, fileName } from "./format.js";
+  import {
+    app,
+    choice,
+    setAudio,
+    setSubtitle,
+    setBurn,
+    castFile,
+    isPlaying,
+    planFor,
+    persist,
+    addSubtitleFiles,
+    removeSubtitleFile,
+    resumeAt,
+  } from "./store.svelte.js";
+  import { open } from "@tauri-apps/plugin-dialog";
+  import { length, resolution, size, fileName, time } from "./format.js";
   import Icon from "./Icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Spinner } from "$lib/components/ui/spinner/index.js";
@@ -18,6 +32,17 @@
 
   // While playing, show what the TV is actually using.
   const audioShown = $derived(playing ? app.status.audio_index : picked?.audio);
+
+  async function pickSubtitles() {
+    const p = path;
+    const picked = await open({
+      multiple: true,
+      title: "Add subtitle files",
+      filters: [{ name: "Subtitles", extensions: ["srt", "vtt"] }],
+    });
+    if (picked?.length) await addSubtitleFiles(p, picked);
+  }
+
   const subtitleShown = $derived.by(() => {
     if (!playing) return picked?.subtitle;
     const s = app.status.subtitle;
@@ -90,10 +115,28 @@
         </div>
       {:else}
         {#if !playing}
-          <Button class="h-10 w-full" onclick={() => castFile(path)} disabled={app.status?.busy}>
-            <Icon name="cast" class="size-4" />
-            Cast to TV
-          </Button>
+          {@const resume = resumeAt(path)}
+          {#if resume > 0}
+            <div class="flex flex-col gap-2">
+              <Button class="h-10 w-full" onclick={() => castFile(path, resume)} disabled={app.status?.busy}>
+                <Icon name="cast" class="size-4" />
+                Resume from {time(resume)}
+              </Button>
+              <Button variant="outline" class="w-full" onclick={() => castFile(path, 0)} disabled={app.status?.busy}>
+                Start from the beginning
+              </Button>
+              {#if m.duration}
+                <div class="h-1 overflow-hidden rounded-full bg-muted" title="{time(resume)} of {time(m.duration)} watched">
+                  <div class="h-full bg-primary" style:width="{Math.min(100, (resume / m.duration) * 100)}%"></div>
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <Button class="h-10 w-full" onclick={() => castFile(path)} disabled={app.status?.busy}>
+              <Icon name="cast" class="size-4" />
+              Cast to TV
+            </Button>
+          {/if}
         {/if}
 
         {#if plan}
@@ -163,8 +206,28 @@
               {/each}
             </Select.Content>
           </Select.Root>
+          {#each m.subtitles.filter((s) => s.added) as s (s.file)}
+            <div class="flex items-center gap-2 rounded-md bg-muted/50 py-1 pr-1 pl-2.5 text-xs">
+              <span class="min-w-0 flex-1 truncate" title={s.file}>{fileName(s.file)}</span>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="size-6"
+                aria-label="Remove subtitle file"
+                title="Remove"
+                onclick={() => removeSubtitleFile(path, s.file)}
+              >
+                <Icon name="x" class="size-3.5" />
+              </Button>
+            </div>
+          {/each}
+          <Button variant="outline" size="sm" class="w-full" onclick={pickSubtitles}>
+            <Icon name="plus" class="size-4" /> Add subtitle file…
+          </Button>
           {#if m.subtitles.length === 1}
-            <span class="text-xs text-muted-foreground">No subtitles in this file. A .srt next to it is picked up automatically.</span>
+            <span class="text-xs text-muted-foreground">
+              No subtitles in this video. Add a .srt or .vtt file; one named like the video, next to it, is picked up by itself.
+            </span>
           {/if}
           {#if subtitleOption?.image}
             <label class="mt-1 flex cursor-pointer items-start justify-between gap-3 text-sm" class:cursor-default={subtitleOption.burn_only}>

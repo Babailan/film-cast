@@ -235,6 +235,7 @@ async fn run() -> Result<()> {
                     audio_index: audio,
                     subtitle,
                     burn_subtitles: burn_subs,
+                    ..Default::default()
                 },
             );
             println!("  plan: {plan}");
@@ -370,6 +371,7 @@ async fn run() -> Result<()> {
                 audio_index: audio,
                 subtitle,
                 burn_subtitles: burn_subs,
+                ..Default::default()
             };
             ctl.cast(dev, file, start, prefs).await?;
             run_console(ctl).await?;
@@ -448,7 +450,7 @@ fn parse_subs(s: &str) -> Result<SubtitleChoice> {
     Ok(match s.to_ascii_lowercase().as_str() {
         "auto" => SubtitleChoice::Auto,
         "off" | "none" => SubtitleChoice::Off,
-        "file" | "external" => SubtitleChoice::External,
+        "file" | "external" => SubtitleChoice::External(0),
         n => {
             SubtitleChoice::Embedded(n.parse().map_err(|_| {
                 anyhow::anyhow!("--subs: expected auto, off, file or a track number")

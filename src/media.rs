@@ -77,6 +77,9 @@ pub struct MediaInfo {
     pub audio: Vec<AudioStream>,
     /// Embedded subtitle tracks, in container order.
     pub subtitles: Vec<SubtitleStream>,
+    /// Subtitle files (.srt / .vtt) the user added for this video, besides
+    /// the one found next to it.
+    pub subtitle_files: Vec<PathBuf>,
 }
 
 impl MediaInfo {
@@ -198,6 +201,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         video,
         audio,
         subtitles,
+        subtitle_files: Vec::new(),
     })
     .and_then(|m: MediaInfo| {
         if m.video.is_none() && m.audio.is_empty() {

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
-  import { app, init, addFiles } from "./lib/store.svelte.js";
+  import { app, init, addFiles, addSubtitleFiles } from "./lib/store.svelte.js";
   import Header from "./lib/Header.svelte";
   import Library from "./lib/Library.svelte";
   import Details from "./lib/Details.svelte";
@@ -25,7 +25,13 @@
         else if (t === "leave") dragging = false;
         else if (t === "drop") {
           dragging = false;
-          if (e.payload.paths?.length) addFiles(e.payload.paths);
+          const paths = e.payload.paths ?? [];
+          // Subtitle files go to the selected video, the rest to the library.
+          const isSub = (p) => /.(srt|vtt)$/i.test(p);
+          const subs = paths.filter(isSub);
+          const videos = paths.filter((p) => !isSub(p));
+          if (subs.length && app.selected) addSubtitleFiles(app.selected, subs);
+          if (videos.length) addFiles(videos);
         }
       })
       .then((u) => (unlisten = u));
@@ -65,6 +71,9 @@
       <div class="flex flex-col items-center gap-3 text-foreground">
         <Icon name="upload" class="size-12" />
         <p class="text-lg font-semibold">Drop to add to your library</p>
+        {#if app.selected}
+          <p class="text-sm text-muted-foreground">Subtitle files (.srt, .vtt) are added to the selected video</p>
+        {/if}
       </div>
     </div>
   {/if}

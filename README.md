@@ -8,10 +8,12 @@ Google Cast built in, from Windows (Linux/macOS should work too).
 - **Instant start.** Playback begins after the first ~12 seconds are ready.
 - **Full quality.** Video the TV can play is remuxed bit-for-bit; video that must be
   converted keeps its source resolution (GPU encoder: NVIDIA, AMD or Intel; x264 otherwise).
-- **Subtitles:** embedded text tracks (SRT, ASS/SSA, WebVTT, mov_text) and sidecar
-  `.srt` / `.vtt` files, switchable during playback. Image subtitles (PGS, VobSub, DVB)
+- **Subtitles:** embedded text tracks (SRT, ASS/SSA, WebVTT, mov_text), sidecar
+  `.srt` / `.vtt` files, and any subtitle files you add, switchable during playback. Image subtitles (PGS, VobSub, DVB)
   are burned into the picture, which converts the video to H.264 while they are on
   (on a 4K file that needs a fast GPU encoder, and starting and skipping get slower).
+- **Picks up where you left off:** the app reopens on the last video and offers to
+  resume each one from where it stopped.
 - **Seeking** anywhere, also with the TV's own remote, landing on the exact second;
   pause, volume, audio track switching.
 - **Desktop app and CLI.** A library of your videos with thumbnails, a TV picker,
@@ -107,7 +109,8 @@ port 42080.
 
 Subtitles: embedded text tracks appear in the desktop app’s side panel and in
 `film-cast subs`. A sidecar `Movie.srt` (or `Movie.en.srt`, `Movie.vtt`) next to
-`Movie.mkv` is picked up automatically. Subtitles are streamed in 6-second chunks
+`Movie.mkv` is picked up automatically; other files can be added per video with
+**Add subtitle file…** in the side panel, or by dropping them on the window. Subtitles are streamed in 6-second chunks
 alongside the video, so casting starts right away (nothing is read in advance) and
 switching tracks is instant, from film-cast or from the TV's own menu.
 

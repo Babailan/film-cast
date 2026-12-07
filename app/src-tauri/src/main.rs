@@ -92,8 +92,12 @@ struct TrackDto {
 
 #[derive(Serialize)]
 struct SubtitleDto {
-    /// "off", "file" or "emb:N" (see `parse_subtitle`).
+    /// "off", "file:N" or "emb:N" (see `parse_subtitle`).
     key: String,
+    /// For a subtitle file: its path.
+    file: Option<String>,
+    /// The user added this file (it can be removed again).
+    added: bool,
     label: String,
     available: bool,
     /// A picture track (PGS, VobSub, DVB): read as text by OCR, or drawn
@@ -177,7 +181,7 @@ fn subtitle_key(c: SubtitleChoice) -> String {
     match c {
         SubtitleChoice::Auto => "auto".into(),
         SubtitleChoice::Off => "off".into(),
-        SubtitleChoice::External => "file".into(),
+        SubtitleChoice::External(k) => format!("file:{k}"),
         SubtitleChoice::Embedded(i) => format!("emb:{i}"),
     }
 }
@@ -185,12 +189,14 @@ fn subtitle_key(c: SubtitleChoice) -> String {
 fn parse_subtitle(key: &str) -> SubtitleChoice {
     match key {
         "off" => SubtitleChoice::Off,
-        "file" => SubtitleChoice::External,
-        k => k
-            .strip_prefix("emb:")
-            .and_then(|i| i.parse().ok())
-            .map(SubtitleChoice::Embedded)
-            .unwrap_or(SubtitleChoice::Auto),
+        "file" => SubtitleChoice::External(0),
+        k => {
+            let num = |p| k.strip_prefix(p).and_then(|i| i.parse().ok());
+            num("emb:")
+                .map(SubtitleChoice::Embedded)
+                .or_else(|| num("file:").map(SubtitleChoice::External))
+                .unwrap_or(SubtitleChoice::Auto)
+        }
     }
 }
 
@@ -217,11 +223,12 @@ fn audio_codec_name(a: &AudioCodec) -> String {
 
 fn media_dto(m: &MediaInfo) -> MediaDto {
     let options = subtitles::options(m);
-    let default_subtitle = if options.iter().any(|o| o.choice == SubtitleChoice::External) {
-        "file"
-    } else {
-        "off"
-    };
+    let files = subtitles::files(m);
+    let default_subtitle = options
+        .iter()
+        .find(|o| matches!(o.choice, SubtitleChoice::External(_)))
+        .map(|o| subtitle_key(o.choice))
+        .unwrap_or_else(|| "off".into());
     MediaDto {
         path: m.path.display().to_string(),
         title: m.title.clone(),
@@ -253,12 +260,20 @@ fn media_dto(m: &MediaInfo) -> MediaDto {
             .collect(),
         subtitles: options
             .into_iter()
-            .map(|o| SubtitleDto {
-                key: subtitle_key(o.choice),
-                label: o.label,
-                available: o.available,
-                image: o.image,
-                burn_only: o.image && !o.readable,
+            .map(|o| {
+                let file = match o.choice {
+                    SubtitleChoice::External(k) => files.get(k),
+                    _ => None,
+                };
+                SubtitleDto {
+                    file: file.map(|f| f.display().to_string()),
+                    added: file.is_some_and(|f| m.subtitle_files.contains(f)),
+                    key: subtitle_key(o.choice),
+                    label: o.label,
+                    available: o.available,
+                    image: o.image,
+                    burn_only: o.image && !o.readable,
+                }
             })
             .collect(),
         default_subtitle: default_subtitle.into(),
@@ -359,10 +374,33 @@ async fn probe_cached(state: &AppState, path: &str) -> CmdResult<MediaInfo> {
     Ok(media)
 }
 
+/// Subtitle files the user added for a video, as sent by the window.
+fn sub_files(files: Option<Vec<String>>) -> Vec<PathBuf> {
+    files.unwrap_or_default().into_iter().map(PathBuf::from).collect()
+}
+
 #[tauri::command]
-async fn probe(state: State<'_, AppState>, path: String) -> CmdResult<MediaDto> {
+async fn probe(
+    state: State<'_, AppState>,
+    path: String,
+    subtitle_files: Option<Vec<String>>,
+) -> CmdResult<MediaDto> {
     state.ctl()?;
-    Ok(media_dto(&probe_cached(&state, &path).await?))
+    let mut media = probe_cached(&state, &path).await?;
+    media.subtitle_files = sub_files(subtitle_files);
+    Ok(media_dto(&media))
+}
+
+/// The user added or removed subtitle files for `path`.
+#[tauri::command]
+async fn set_subtitle_files(
+    state: State<'_, AppState>,
+    path: String,
+    subtitle_files: Vec<String>,
+) -> CmdResult<()> {
+    let files = sub_files(Some(subtitle_files));
+    state.ctl()?.set_subtitle_files(&PathBuf::from(path), files).await;
+    Ok(())
 }
 
 /// What casting `path` to the device would do: copy or convert.
@@ -376,8 +414,10 @@ async fn plan_for(
     burn_subtitles: Option<bool>,
     force_transcode: bool,
     no_hevc: bool,
+    subtitle_files: Option<Vec<String>>,
 ) -> CmdResult<PlanDto> {
-    let media = probe_cached(&state, &path).await?;
+    let mut media = probe_cached(&state, &path).await?;
+    media.subtitle_files = sub_files(subtitle_files);
     let caps = device_id
         .and_then(|id| {
             let devices = state.devices.lock().unwrap();
@@ -398,6 +438,7 @@ async fn plan_for(
             .map(parse_subtitle)
             .unwrap_or(SubtitleChoice::Off),
         burn_subtitles: burn_subtitles.unwrap_or(false),
+        subtitle_files: media.subtitle_files.clone(),
     };
     let p = plan::plan(&media, caps, &prefs);
     let video = match &p.video {
@@ -475,11 +516,13 @@ async fn cast(
     state: State<'_, AppState>,
     device_id: String,
     path: String,
+    start: Option<f64>,
     audio: Option<usize>,
     subtitle: String,
     burn_subtitles: Option<bool>,
     force_transcode: bool,
     no_hevc: bool,
+    subtitle_files: Option<Vec<String>>,
 ) -> CmdResult<()> {
     let ctl = state.ctl()?;
     let device = state
@@ -496,8 +539,9 @@ async fn cast(
         audio_index: audio,
         subtitle: parse_subtitle(&subtitle),
         burn_subtitles: burn_subtitles.unwrap_or(false),
+        subtitle_files: sub_files(subtitle_files),
     };
-    ctl.cast(device, PathBuf::from(path), 0.0, prefs)
+    ctl.cast(device, PathBuf::from(path), start.unwrap_or(0.0).max(0.0), prefs)
         .await
         .map_err(err)
 }
@@ -611,6 +655,7 @@ fn main() {
             discover,
             filter_videos,
             probe,
+            set_subtitle_files,
             plan_for,
             thumbnail,
             cast,

@@ -1,7 +1,7 @@
 <script>
   import { open } from "@tauri-apps/plugin-dialog";
   import { app, addFiles, removeFile, clearFiles, castFile, isPlaying, persist } from "./store.svelte.js";
-  import { length, resolution, size, fileName } from "./format.js";
+  import { length, resolution, size, fileName, time } from "./format.js";
   import Icon from "./Icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Badge } from "$lib/components/ui/badge/index.js";
@@ -39,6 +39,13 @@
     </div>
   {:else}
     <Skeleton class="size-full rounded-none" />
+  {/if}
+  {@const watched = app.resume[path]}
+  {@const total = app.media[path]?.duration}
+  {#if watched && total}
+    <div class="absolute inset-x-0 bottom-0 h-1 bg-black/50" title="Left off at {time(watched)}">
+      <div class="h-full bg-primary" style:width="{Math.min(100, (watched / total) * 100)}%"></div>
+    </div>
   {/if}
 {/snippet}
 

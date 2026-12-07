@@ -61,6 +61,8 @@ pub struct Prefs {
     /// Show an image subtitle track by drawing it into the picture (exact
     /// look, converts the video) instead of reading it as text.
     pub burn_subtitles: bool,
+    /// Subtitle files the user added (see `MediaInfo::subtitle_files`).
+    pub subtitle_files: Vec<std::path::PathBuf>,
 }
 
 /// Does `v` carry HDR (PQ or HLG transfer)?
@@ -295,6 +297,7 @@ mod tests {
                     text: f == "SRT",
                 })
                 .collect(),
+            subtitle_files: Vec::new(),
         }
     }
 

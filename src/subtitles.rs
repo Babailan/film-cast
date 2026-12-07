@@ -21,12 +21,13 @@ pub struct Cue {
 /// Which subtitles to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubtitleChoice {
-    /// The sidecar file if there is one, otherwise none.
+    /// The first subtitle file if there is one, otherwise none.
     #[default]
     Auto,
     Off,
-    /// The sidecar `.srt` / `.vtt` next to the video.
-    External,
+    /// A subtitle file: index into [`files`] (the one next to the video
+    /// first, then those the user added).
+    External(usize),
     /// Embedded track, index into `MediaInfo::subtitles`.
     Embedded(usize),
 }
@@ -408,8 +409,8 @@ pub struct SubtitleOption {
     pub readable: bool,
 }
 
-/// Everything a user can pick for `media`: Off, the sidecar file if any,
-/// then every embedded track.
+/// Everything a user can pick for `media`: Off, the subtitle files (next
+/// to the video, then added by the user), then every embedded track.
 pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
     let plain = |choice, label: String| SubtitleOption {
         choice,
@@ -419,9 +420,9 @@ pub fn options(media: &MediaInfo) -> Vec<SubtitleOption> {
         readable: true,
     };
     let mut out = vec![plain(SubtitleChoice::Off, "Off".into())];
-    if let Some(p) = find_sidecar(&media.path) {
+    for (k, p) in files(media).iter().enumerate() {
         out.push(plain(
-            SubtitleChoice::External,
+            SubtitleChoice::External(k),
             format!("File: {}", p.file_name().unwrap_or_default().to_string_lossy()),
         ));
     }
@@ -488,6 +489,24 @@ pub fn ensure_text(media: &MediaInfo, index: usize) -> Result<()> {
 }
 
 /// `movie.srt`, `movie.en.srt`, `movie.vtt`… next to `video`.
+/// Subtitle files for `media`: the one next to the video (if any), then
+/// those the user added, without repeats.
+pub fn files(media: &MediaInfo) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = find_sidecar(&media.path).into_iter().collect();
+    for p in &media.subtitle_files {
+        if !out.iter().any(|o| same_file(o, p)) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 pub fn find_sidecar(video: &Path) -> Option<PathBuf> {
     let dir = video.parent()?;
     let stem = video.file_stem()?.to_string_lossy().to_lowercase();

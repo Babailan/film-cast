@@ -54,7 +54,7 @@ pub struct AppStatus {
     pub busy: bool,
 }
 
-/// Every text track of `media` that can be streamed (sidecar file first).
+/// Every text track of `media` that can be streamed (subtitle files first).
 pub fn text_tracks(media: &MediaInfo) -> Vec<TextTrack> {
     prepare_subs(media, SubtitleChoice::Off, false)
         .map(|s| s.tracks)
@@ -62,10 +62,13 @@ pub fn text_tracks(media: &MediaInfo) -> Vec<TextTrack> {
 }
 
 /// Text tracks streamed as HLS subtitle renditions (`s{k}.m3u8`): the
-/// subtitle file next to the video, if any, then every embedded text track.
+/// subtitle files (next to the video, then added by the user), then every
+/// embedded text track.
 #[derive(Clone, Default)]
 struct Subs {
     tracks: Vec<TextTrack>,
+    /// The subtitle files these tracks were made from (`subtitles::files`).
+    files: Vec<PathBuf>,
     sources: Vec<SubtitleChoice>,
     active: Option<usize>,
     /// Image track drawn into the picture instead (index into
@@ -117,14 +120,14 @@ impl Subs {
             SubtitleChoice::Auto => self
                 .sources
                 .iter()
-                .position(|s| *s == SubtitleChoice::External),
+                .position(|s| matches!(s, SubtitleChoice::External(_))),
             wanted => Some(
                 self.sources
                     .iter()
                     .position(|s| *s == wanted)
                     .with_context(|| match wanted {
-                        SubtitleChoice::External => {
-                            "no .srt/.vtt subtitle file next to the video".to_string()
+                        SubtitleChoice::External(_) => {
+                            "that subtitle file is missing or has no subtitles in it".to_string()
                         }
                         _ => "that subtitle track cannot be shown".to_string(),
                     })?,
@@ -138,19 +141,25 @@ impl Subs {
 /// while the stream is converted. Image tracks (PGS, VobSub) are streamed as
 /// text too, read by OCR as the film plays, when Tesseract is installed.
 fn prepare_subs(media: &MediaInfo, choice: SubtitleChoice, burn: bool) -> Result<Subs> {
-    let mut subs = Subs::default();
-    if let Some(p) = subtitles::find_sidecar(&media.path) {
-        match subtitles::load(&p) {
+    let mut subs = Subs {
+        files: subtitles::files(media),
+        ..Subs::default()
+    };
+    for (k, p) in subs.files.iter().enumerate() {
+        match subtitles::load(p) {
             Ok(cues) if !cues.is_empty() => {
                 tracing::info!("subtitle file: {}", p.display());
                 subs.tracks.push(TextTrack {
-                    name: "Subtitles (file)".into(),
+                    name: p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Subtitles (file)".into()),
                     language: None,
                     source: TextSource::File(Arc::new(cues)),
                 });
-                subs.sources.push(SubtitleChoice::External);
+                subs.sources.push(SubtitleChoice::External(k));
             }
-            Ok(_) => {}
+            Ok(_) => tracing::warn!("no subtitles found in {}", p.display()),
             Err(e) => tracing::warn!("could not read {}: {e}", p.display()),
         }
     }
@@ -284,7 +293,8 @@ impl Controller {
             s.device = Some(device.name.clone());
             s.message = "Reading file…".into();
         });
-        let media = tokio::task::spawn_blocking(move || crate::media::probe(&file)).await??;
+        let mut media = tokio::task::spawn_blocking(move || crate::media::probe(&file)).await??;
+        media.subtitle_files = prefs.subtitle_files.clone();
         let plan = plan::plan(&media, device.caps(), &prefs);
         tracing::info!("{media}plan: {plan}");
 
@@ -612,6 +622,19 @@ impl Controller {
         pb.client.set_volume(level).await
     }
 
+    /// The user added or removed subtitle files for `video`. If it is
+    /// playing, the change reaches the TV with the next [`Self::set_subtitle`]
+    /// that involves a file (the stream then restarts with the new tracks).
+    pub async fn set_subtitle_files(&self, video: &Path, files: Vec<PathBuf>) {
+        let mut cur = self.current.lock().await;
+        if let Some(pb) = cur.as_mut()
+            && pb.media.path == video
+        {
+            pb.media.subtitle_files = files.clone();
+            pb.prefs.subtitle_files = files;
+        }
+    }
+
     /// Switch subtitles during playback. Every text track (image tracks read
     /// by OCR included) is already part of the stream, so switching between
     /// them only tells the TV which one to show. Turning burn-in on or off
@@ -623,12 +646,22 @@ impl Controller {
             bail!("nothing is playing")
         };
         tracing::info!("subtitles: {choice:?}{}", if burn { " (burn in)" } else { "" });
-        let mut wanted = pb.subs.clone();
-        wanted.select(&pb.media, choice, burn)?;
+        // A subtitle file added or removed since the stream started is only
+        // part of a new stream: rebuild the tracks when a file is involved.
+        let files_changed = subtitles::files(&pb.media) != pb.subs.files;
+        let is_file = |c: SubtitleChoice| matches!(c, SubtitleChoice::External(_));
+        let rebuild = files_changed && (is_file(choice) || is_file(pb.subs.choice()));
+        let wanted = if rebuild {
+            prepare_subs(&pb.media, choice, burn)?
+        } else {
+            let mut w = pb.subs.clone();
+            w.select(&pb.media, choice, burn)?;
+            w
+        };
         let mut prefs = pb.prefs.clone();
         prefs.subtitle = choice;
         prefs.burn_subtitles = burn;
-        if wanted.burned != pb.subs.burned {
+        if rebuild || wanted.burned != pb.subs.burned {
             let plan = plan::plan(&pb.media, pb.device.caps(), &prefs);
             let position = self.status.borrow().position;
             tracing::info!("subtitles {choice:?} at {}: {plan}", crate::fmt_time(position));

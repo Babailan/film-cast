@@ -22,6 +22,11 @@ export const app = $state({
   view: saved.view === "grid" ? "grid" : "list",
   /** path → { audio, subtitle, burn } picked by the user. */
   choices: saved.choices ?? {},
+  /** path → subtitle files (.srt / .vtt) the user added for that video. */
+  subFiles: saved.subFiles ?? {},
+  /** path → seconds watched, to resume from; the last video played is `lastPlayed`. */
+  resume: saved.resume ?? {},
+  lastPlayed: saved.lastPlayed ?? null,
   options: { forceTranscode: false, noHevc: false, checkNews: true, ...(saved.options ?? {}) },
   /** StatusDto from the controller. */
   status: null,
@@ -38,6 +43,9 @@ export function persist() {
       selected: app.selected,
       view: app.view,
       choices: app.choices,
+      subFiles: app.subFiles,
+      resume: app.resume,
+      lastPlayed: app.lastPlayed,
       options: app.options,
     }),
   );
@@ -75,8 +83,13 @@ export async function init() {
   app.fatal = await invoke("startup_error");
   if (app.fatal) return;
   app.status = await invoke("current_status");
-  await listen("status", (e) => (app.status = e.payload));
+  await listen("status", (e) => {
+    app.status = e.payload;
+    remember(e.payload);
+  });
   for (const f of app.files) loadMedia(f);
+  // Open on the video played last.
+  if (app.lastPlayed && app.files.includes(app.lastPlayed)) app.selected = app.lastPlayed;
   const opened = await invoke("startup_files");
   if (opened.length) {
     await addFiles(opened);
@@ -120,6 +133,8 @@ export async function addFiles(paths) {
 export function removeFile(path) {
   app.files = app.files.filter((f) => f !== path);
   delete app.choices[path];
+  delete app.subFiles[path];
+  delete app.resume[path];
   if (app.selected === path) app.selected = app.files[0] ?? null;
   persist();
 }
@@ -127,13 +142,15 @@ export function removeFile(path) {
 export function clearFiles() {
   app.files = [];
   app.choices = {};
+  app.subFiles = {};
+  app.resume = {};
   app.selected = null;
   persist();
 }
 
 async function loadMedia(path) {
   try {
-    app.media[path] = await invoke("probe", { path });
+    app.media[path] = await invoke("probe", { path, subtitleFiles: app.subFiles[path] ?? [] });
   } catch (e) {
     app.media[path] = { error: String(e) };
     return;
@@ -145,13 +162,48 @@ async function loadMedia(path) {
   }
 }
 
+/** Less than this far in, or this close to the end, a video starts from the beginning. */
+const RESUME_MIN = 30;
+const RESUME_END = 60;
+let savedAt = 0;
+
+/** Note how far the playing video got, so it can be resumed next time. */
+function remember(st) {
+  const path = st?.file;
+  if (!path || !app.files.includes(path) || st.busy) return;
+  const playing = st.player_state === "PLAYING" || st.player_state === "PAUSED";
+  const finished = st.phase === "Finished";
+  if (!playing && !finished) return;
+  const nearEnd = st.duration && st.position > st.duration - RESUME_END;
+  if (finished || nearEnd || st.position < RESUME_MIN) {
+    if (!(path in app.resume) && app.lastPlayed === path) return;
+    delete app.resume[path];
+  } else {
+    app.resume[path] = Math.floor(st.position);
+  }
+  const changed = app.lastPlayed !== path;
+  app.lastPlayed = path;
+  // Saved every few seconds, and at once when something else starts.
+  if (changed || finished || Date.now() - savedAt > 5000) {
+    savedAt = Date.now();
+    persist();
+  }
+}
+
+/** Where `path` would resume, in seconds, or 0 to start from the beginning. */
+export function resumeAt(path) {
+  return app.resume[path] ?? 0;
+}
+
 /** The user's audio/subtitle pick for `path`, with the file's defaults. */
 export function choice(path) {
   const m = app.media[path];
   const c = app.choices[path] ?? {};
+  // Before several files could be added, the one subtitle file was "file".
+  const subtitle = c.subtitle === "file" ? "file:0" : c.subtitle;
   return {
     audio: c.audio ?? m?.default_audio ?? 0,
-    subtitle: c.subtitle ?? m?.default_subtitle ?? "off",
+    subtitle: subtitle ?? m?.default_subtitle ?? "off",
     /** Draw a picture subtitle track into the picture instead of reading it as text. */
     burn: c.burn ?? false,
   };
@@ -180,7 +232,8 @@ export async function setBurn(path, burn) {
   if (isPlaying(path)) await call("set_subtitle", { key: choice(path).subtitle, burn });
 }
 
-export async function castFile(path) {
+/** Cast `path`, from `start` seconds; by default where it was left off. */
+export async function castFile(path, start = resumeAt(path)) {
   if (!app.deviceId) {
     toast("No TV selected. Turn the TV on and press refresh.", "warning");
     return;
@@ -191,12 +244,58 @@ export async function castFile(path) {
   await call("cast", {
     deviceId: app.deviceId,
     path,
+    start,
     audio: c.audio,
     subtitle: c.subtitle,
     burnSubtitles: c.burn,
     forceTranscode: app.options.forceTranscode,
     noHevc: app.options.noHevc,
+    subtitleFiles: app.subFiles[path] ?? [],
   });
+}
+
+/** Subtitle keys ("file:N") of `path`'s files, in menu order, mapped to their paths. */
+function fileKeys(path) {
+  const keys = {};
+  for (const s of app.media[path]?.subtitles ?? []) if (s.file) keys[s.key] = s.file;
+  return keys;
+}
+
+/** Re-read `path`'s subtitle menu after its files changed, keeping the pick on the same file. */
+async function subFilesChanged(path, show) {
+  const before = fileKeys(path);
+  const pickedFile = before[choice(path).subtitle];
+  const files = app.subFiles[path] ?? [];
+  persist();
+  if (isPlaying(path)) await call("set_subtitle_files", { path, subtitleFiles: files });
+  try {
+    app.media[path] = await invoke("probe", { path, subtitleFiles: files });
+  } catch (e) {
+    toast(String(e));
+    return;
+  }
+  const after = Object.entries(fileKeys(path));
+  const keyOf = (file) => after.find(([, f]) => f === file)?.[0];
+  const wanted = (show && keyOf(show)) ?? (pickedFile && keyOf(pickedFile)) ?? null;
+  if (wanted) {
+    if (wanted !== choice(path).subtitle || show) await setSubtitle(path, wanted);
+  } else if (pickedFile) {
+    await setSubtitle(path, "off");
+  }
+}
+
+/** Add subtitle files for `path` and show the first one. */
+export async function addSubtitleFiles(path, files) {
+  const list = app.subFiles[path] ?? [];
+  for (const f of files) if (!list.includes(f)) list.push(f);
+  app.subFiles[path] = list;
+  await subFilesChanged(path, files[0]);
+}
+
+export async function removeSubtitleFile(path, file) {
+  app.subFiles[path] = (app.subFiles[path] ?? []).filter((f) => f !== file);
+  if (!app.subFiles[path].length) delete app.subFiles[path];
+  await subFilesChanged(path, null);
 }
 
 export async function planFor(path) {
@@ -209,6 +308,7 @@ export async function planFor(path) {
       burnSubtitles: choice(path).burn,
       forceTranscode: app.options.forceTranscode,
       noHevc: app.options.noHevc,
+      subtitleFiles: app.subFiles[path] ?? [],
     });
   } catch {
     return null;
