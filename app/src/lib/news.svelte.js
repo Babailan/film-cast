@@ -4,6 +4,8 @@
 // Advanced. Checked at start-up, at most every CHECK_HOURS.
 
 import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { app } from "./store.svelte.js";
 
 const REPO = "Babailan/film-cast";
@@ -13,6 +15,16 @@ const ANNOUNCEMENTS_URL = `https://raw.githubusercontent.com/${REPO}/master/anno
 const LINK_PREFIX = `https://github.com/${REPO}/`;
 const CHECK_HOURS = 12;
 const STORE = "film-cast-news";
+
+/** Installing a newer release by itself (installed copies only). */
+export const update = $state({
+  /** "idle" | "downloading" | "ready" | "installing" | "failed" */
+  state: "idle",
+  version: null,
+  done: 0,
+  total: 0,
+  error: null,
+});
 
 export const news = $state({
   /** Notices not dismissed: { id, kind: "update"|"info"|"warning", message, link?, linkText? } */
@@ -64,6 +76,7 @@ function pick(data, version) {
     items.push({
       id: `release:${r.tag}`,
       kind: "update",
+      version: r.tag.replace(/^v/i, ""),
       message: `Film Cast ${r.tag.replace(/^v/i, "")} is out (you have ${version}).`,
       link: safeLink(r.url),
       linkText: "Download",
@@ -118,6 +131,42 @@ export async function checkNews() {
     save(data);
   }
   news.items = pick(data, version);
+  const next = news.items.find((i) => i.kind === "update");
+  if (next) downloadUpdate(next.version);
+}
+
+let progressListening = false;
+
+/** Fetch and check the new installer in the background, Discord-style. */
+async function downloadUpdate(version) {
+  if (update.version === version && ["downloading", "ready", "installing"].includes(update.state)) return;
+  if (!(await invoke("update_supported").catch(() => false))) return;
+  if (!progressListening) {
+    progressListening = true;
+    await listen("update-progress", (e) => {
+      if (e.payload.version !== update.version) return;
+      update.done = e.payload.done;
+      update.total = e.payload.total;
+    });
+  }
+  Object.assign(update, { state: "downloading", version, done: 0, total: 0, error: null });
+  try {
+    await invoke("download_update", { version });
+    update.state = "ready";
+  } catch (e) {
+    Object.assign(update, { state: "failed", error: String(e) });
+  }
+}
+
+/** Close the app, install the downloaded update and start the new version. */
+export async function installUpdate() {
+  update.state = "installing";
+  try {
+    await invoke("install_update");
+  } catch (e) {
+    // Most often: the Windows permission prompt was declined. Try again later.
+    Object.assign(update, { state: "ready", error: String(e) });
+  }
 }
 
 export function dismiss(id) {

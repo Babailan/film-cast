@@ -9,6 +9,9 @@
 ; Program Files, adds Start Menu / desktop shortcuts, a Windows Firewall rule
 ; for film-cast (the TV fetches the stream from this PC), and an entry
 ; in Settings > Apps for uninstalling.
+;
+; /S /UPDATE is how the app updates itself: silent, waits for the app to
+; close, keeps the user's shortcut choices and starts the new version.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -67,12 +70,22 @@ VIAddVersionKey "LegalCopyright" "MIT licence"
 
 !insertmacro MUI_LANGUAGE "English"
 
+; 1 when run by the app to update itself (/UPDATE).
+Var Update
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "${NAME} needs 64-bit Windows."
     Abort
   ${EndIf}
   SetRegView 64
+  StrCpy $Update 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
   ; The app's window is drawn by Microsoft Edge WebView2 (part of Windows 11
   ; and current Windows 10). Warn when it is missing instead of failing later.
   ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
@@ -94,6 +107,29 @@ FunctionEnd
 Section "${NAME} (required)" SecMain
   SectionIn RO
   SetShellVarContext all
+
+  ; The app quits to be updated: wait until its exe is free (up to 30 s).
+  StrCpy $1 0
+  ${DoWhile} ${FileExists} "$INSTDIR\film-cast-gui.exe"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\film-cast-gui.exe" a
+    ${IfNot} ${Errors}
+      FileClose $0
+      ${Break}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    ${If} $1 >= 60
+      ${If} ${Silent}
+        nsExec::Exec 'taskkill /IM film-cast-gui.exe /F'
+        Sleep 1000
+        ${Break}
+      ${EndIf}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close ${NAME} to continue." IDRETRY +2
+      Abort
+      StrCpy $1 0
+    ${EndIf}
+    Sleep 500
+  ${Loop}
 
   ; Upgrade: drop the old files first so removed plugins/DLLs don't linger.
   RMDir /r "$INSTDIR\gstreamer"
@@ -138,7 +174,20 @@ SectionEnd
 
 Section "Desktop shortcut" SecDesktop
   SetShellVarContext all
+  ; An update keeps the shortcut only if the user still has it.
+  ${If} $Update == 1
+  ${AndIfNot} ${FileExists} "$DESKTOP\${NAME}.lnk"
+    Return
+  ${EndIf}
   CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\film-cast-gui.exe" "" "$INSTDIR\film-cast-gui.exe" 0
+SectionEnd
+
+Section "-Start the new version"
+  ; After an update, start the app again as the user, not as administrator
+  ; like this installer: Explorer starts it.
+  ${If} $Update == 1
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\film-cast-gui.exe"'
+  ${EndIf}
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

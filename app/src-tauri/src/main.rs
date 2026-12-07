@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod thumbnail;
+mod update;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -628,6 +629,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
+        .manage(update::Updater::default())
         .setup(move |app| {
             // Push status to the UI whenever it changes (position ticks included).
             if let Some(ctl) = ctl.clone() {
@@ -668,6 +670,9 @@ fn main() {
             current_status,
             open_logs,
             log_ui,
+            update::update_supported,
+            update::download_update,
+            update::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the film-cast window");

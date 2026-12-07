@@ -278,5 +278,8 @@ if (-not $NoInstaller) {
         & $makensis /V2 "/DVERSION=$version" "/DSOURCE=$Output" "/DOUTFILE=$setup" (Join-Path $root 'installer\film-cast.nsi')
         if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
         Write-Host ("Installer: {0} ({1:N0} MB)" -f $setup, ((Get-Item $setup).Length / 1MB))
+        # Signature the app checks before installing an update by itself.
+        node (Join-Path $root 'scripts\update-signing.mjs') sign $setup $version
+        if ($LASTEXITCODE -ne 0) { throw 'signing the installer failed' }
     }
 }
