@@ -33,7 +33,7 @@ use anyhow::{Result, bail};
 use crate::hls::{AUDIO_PL, MASTER, Mode, STARTUP_STALL, Session, SessionState, VIDEO_PL};
 use crate::media::MediaInfo;
 use crate::plan::{StreamPlan, VideoAction};
-use crate::subtitles::{RawCue, finish_cues};
+use crate::subtitles::{RawCue, finish_cues, samples_near};
 use crate::textstream::{self, TextSource, TextTrack};
 
 /// Length of a video or audio segment in the playlists, seconds.
@@ -103,9 +103,13 @@ impl MemTrack {
     /// segment (`ftyp` + `moov`) and chunks (`styp`? `moof` `mdat`).
     pub(crate) fn push(&self, data: &[u8]) {
         let mut m = self.inner.lock().unwrap();
-        m.pending.extend_from_slice(data);
+        let mut pending = std::mem::take(&mut m.pending);
+        pending.extend_from_slice(data);
+        // Walk the complete boxes, then drop them from the front in one go
+        // (removing each one by itself moved the megabytes after it again).
+        let mut off = 0;
         loop {
-            let p = &m.pending;
+            let p = &pending[off..];
             if p.len() < 8 {
                 break;
             }
@@ -117,15 +121,18 @@ impl MemTrack {
             };
             if size < header {
                 tracing::warn!("muxer output is not ISO BMFF; dropping {} bytes", p.len());
-                m.pending.clear();
+                off = pending.len();
                 break;
             }
             if p.len() < size {
                 break;
             }
-            let bx: Vec<u8> = m.pending.drain(..size).collect();
+            let bx = p[..size].to_vec();
+            off += size;
             self.take_box(&mut m, bx);
         }
+        pending.drain(..off);
+        m.pending = pending;
     }
 
     fn take_box(&self, m: &mut MemInner, bx: Vec<u8>) {
@@ -747,7 +754,7 @@ impl VodSession {
         }
         let b = (a + TEXT_SECS).min(self.duration);
         let cues = match &track.source {
-            TextSource::File(cues) => cues.to_vec(),
+            TextSource::File(cues) => cues.clone(),
             source @ (TextSource::Embedded(_) | TextSource::Ocr(_)) => {
                 // OCR takes a moment per image, and its cues end only when
                 // the next subtitle is read: give image tracks longer.
@@ -767,9 +774,11 @@ impl VodSession {
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 };
-                let mut raw = self.old_cues.lock().unwrap()[k].clone();
-                raw.extend(run.session.text.raw(k));
-                finish_cues(dedup(raw))
+                // Only the samples around this chunk, not the whole film so far.
+                let mut raw = Vec::new();
+                samples_near(&self.old_cues.lock().unwrap()[k], a, b, &mut raw);
+                run.session.text.raw_near(k, a, b, &mut raw);
+                Arc::new(finish_cues(dedup(raw)))
             }
         };
         // Cue times are file times, and so are the media decode times.
@@ -880,6 +889,11 @@ fn covers(mut ranges: Vec<(f64, f64)>, a: f64, b: f64) -> bool {
 }
 
 /// The same sample collected by two runs counts once.
+#[cfg(test)]
+pub(crate) fn dedup_for_test(raw: Vec<RawCue>) -> Vec<RawCue> {
+    dedup(raw)
+}
+
 fn dedup(mut raw: Vec<RawCue>) -> Vec<RawCue> {
     raw.sort_by(|x, y| {
         x.0.unwrap_or(-1.0)

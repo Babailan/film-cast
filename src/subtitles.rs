@@ -204,6 +204,28 @@ pub fn extract_embedded(
 /// A subtitle sample from the demuxer: (pts, duration, WebVTT text), seconds.
 pub(crate) type RawCue = (Option<f64>, Option<f64>, String);
 
+/// Longest a cue without a duration is shown.
+const MAX_CUE_SECS: f64 = 8.0;
+
+/// The samples of `raw` that a chunk starting at `lo` and ending before
+/// `hi` needs: those starting in `[lo, hi + 8 s]` and the first one after,
+/// which give the cues in the chunk their end times in [`finish_cues`]
+/// (a cue without a duration ends at the next one, after at most 8 s).
+/// Copies only these, not every sample collected so far. Appends to `out`.
+pub(crate) fn samples_near(raw: &[RawCue], lo: f64, hi: f64, out: &mut Vec<RawCue>) {
+    let until = hi + MAX_CUE_SECS;
+    let mut next: Option<&RawCue> = None;
+    for r in raw {
+        let Some(t) = r.0 else { continue };
+        if t >= lo && t <= until {
+            out.push(r.clone());
+        } else if t > until && next.is_none_or(|n| n.0.is_some_and(|nt| t < nt)) {
+            next = Some(r);
+        }
+    }
+    out.extend(next.cloned());
+}
+
 /// Turn (pts, duration, text) samples into ordered cues with an end time.
 pub(crate) fn finish_cues(mut raw: Vec<RawCue>) -> Vec<Cue> {
     raw.retain(|r| r.0.is_some());
@@ -220,7 +242,7 @@ pub(crate) fn finish_cues(mut raw: Vec<RawCue>) -> Vec<Cue> {
                     .copied()
                     .filter(|n| *n > start)
                     .unwrap_or(start + 4.0)
-                    .min(start + 8.0),
+                    .min(start + MAX_CUE_SECS),
             };
             Cue { start, end, text }
         })
@@ -554,6 +576,8 @@ pub fn parse(text: &str) -> Vec<Cue> {
             });
         }
     }
+    // In time order (files are not always), which chunking relies on.
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     cues
 }
 

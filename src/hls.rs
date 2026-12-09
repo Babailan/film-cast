@@ -223,6 +223,7 @@ impl Session {
         let src = make("filesrc")?;
         src.set_property("location", media.path.to_string_lossy().to_string());
         let parse = make("parsebin")?;
+        keep_whole_eac3_frames(&parse);
         pipeline.add_many([&src, &parse])?;
         src.link(&parse)?;
 
@@ -1080,6 +1081,27 @@ fn running_time_is_file_time(pad: &gst::Pad) {
 /// Fixed caps of the stream behind `pad`: negotiated caps if any, else the
 /// caps the demuxer announced in the stream collection, else the pad query
 /// (which may be a parser's template and too broad to pick a decoder).
+/// E-AC-3 7.1 carries the extra two channels in a dependent substream inside
+/// each frame. `ac3parse` cuts every frame into its two substreams with the
+/// same timestamp, and the decoder turns each into 32 ms of audio: twice the
+/// audio, timestamps that go backwards, and a muxer that never completes a
+/// segment (the stream never starts). A demuxer that already delivers whole
+/// frames (`framed=true`, e.g. Matroska and MP4) needs no parser: hand those
+/// frames to the decoder as they are, which decodes them as 7.1.
+fn keep_whole_eac3_frames(parsebin: &gst::Element) {
+    parsebin.connect("autoplug-continue", false, |args| {
+        let whole_eac3 = args
+            .get(2)
+            .and_then(|v| v.get::<gst::Caps>().ok())
+            .and_then(|caps| {
+                let s = caps.structure(0)?;
+                Some(s.name() == "audio/x-eac3" && s.get::<bool>("framed").unwrap_or(false))
+            })
+            .unwrap_or(false);
+        Some((!whole_eac3).to_value())
+    });
+}
+
 fn stream_caps(pad: &gst::Pad) -> gst::Caps {
     pad.current_caps()
         .or_else(|| pad.stream().and_then(|s| s.caps()))

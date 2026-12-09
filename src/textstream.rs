@@ -247,6 +247,12 @@ impl TextStreams {
         self.raw[k].lock().unwrap().clone()
     }
 
+    /// The samples of track `k` a chunk `[lo, hi)` needs (see
+    /// [`crate::subtitles::samples_near`]), appended to `out`.
+    pub(crate) fn raw_near(&self, k: usize, lo: f64, hi: f64, out: &mut Vec<RawCue>) {
+        crate::subtitles::samples_near(&self.raw[k].lock().unwrap(), lo, hi, out);
+    }
+
     /// Furthest source-file time the demuxer has delivered, in seconds.
     pub(crate) fn demux_secs(&self) -> f64 {
         self.demux_pos.load(Ordering::Relaxed) as f64 / 1e9
@@ -375,9 +381,15 @@ fn playlist(k: usize, chunks: usize, end: Option<f64>) -> String {
 /// every chunk it overlaps leaves merging the copies to the player, and Cast
 /// receivers then cut it short or show it twice. A cue already showing when
 /// the session starts goes into the first chunk.
+///
+/// `cues` are in start order, so the ones starting in the chunk are found by
+/// binary search instead of a pass over the whole film.
 pub(crate) fn chunk(cues: &[Cue], start: f64, a: f64, b: f64, timestamp_map: u64) -> String {
     let mut out = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{timestamp_map},LOCAL:00:00:00.000\n\n");
-    for c in cues {
+    let at = |c: &Cue| (c.start - start).max(0.0);
+    let first = cues.partition_point(|c| at(c) < a);
+    let last = first + cues[first..].partition_point(|c| at(c) < b);
+    for c in &cues[first..last] {
         let (s, e) = ((c.start - start).max(0.0), c.end - start);
         if e <= 0.0 || s < a || s >= b {
             continue;
@@ -519,6 +531,45 @@ mod tests {
         v.extend_from_slice(kind);
         v.extend_from_slice(body);
         v
+    }
+
+    /// Chunks made from only the samples near them are the same as chunks
+    /// made from every sample: cues with and without durations, duplicates,
+    /// gaps longer than 8 s, out of order, missing timestamps.
+    #[test]
+    fn chunk_from_nearby_samples_matches_all_samples() {
+        let mut seed = 12345u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut raw: Vec<RawCue> = Vec::new();
+        let mut t = 0.0;
+        while t < 3600.0 {
+            t += match rnd(10) {
+                0 => 0.0,                     // same time as the last one
+                1 => 9.0 + rnd(30) as f64,    // long gap
+                _ => 0.5 + rnd(40) as f64 / 10.0,
+            };
+            let dur = (rnd(3) == 0).then(|| 0.5 + rnd(50) as f64 / 10.0);
+            let pts = (rnd(50) != 0).then_some(t);
+            raw.push((pts, dur, format!("line {}", rnd(5))));
+            if rnd(20) == 0 {
+                raw.push(raw.last().unwrap().clone()); // seen by two runs
+            }
+        }
+        // Delivered a little out of order.
+        for i in (1..raw.len()).step_by(7) {
+            raw.swap(i - 1, i);
+        }
+        let all = finish_cues(crate::vod::dedup_for_test(raw.clone()));
+        for n in 0..(3700.0 / CHUNK_SECS) as usize {
+            let (a, b) = (n as f64 * CHUNK_SECS, (n + 1) as f64 * CHUNK_SECS);
+            let mut near = Vec::new();
+            crate::subtitles::samples_near(&raw, a, b, &mut near);
+            let near = finish_cues(crate::vod::dedup_for_test(near));
+            assert_eq!(chunk(&all, 0.0, a, b, 0), chunk(&near, 0.0, a, b, 0), "chunk {n}");
+        }
     }
 
     #[test]
