@@ -1,10 +1,11 @@
 <script>
-  import { app, scan, persist, device, openLogs, logProblem } from "./store.svelte.js";
+  import { app, persist, device, openLogs, logProblem } from "./store.svelte.js";
+  import { checkNews } from "./news.svelte.js";
+  import About from "./About.svelte";
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { Button } from "$lib/components/ui/button/index.js";
-  import { Spinner } from "$lib/components/ui/spinner/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount } from "svelte";
@@ -36,16 +37,44 @@
     openUrl(REPORT_URL).catch((e) => logProblem("error", `open report page: ${e}`));
   }
 
+  let aboutOpen = $state(false);
+
+  function setCheckUpdates(on) {
+    app.options.checkNews = on;
+    persist();
+    checkNews();
+  }
+
   function quality(d) {
     return d.hevc ? `${d.max_height === 2160 ? "4K" : "1080p"} · HEVC` : "H.264 only";
   }
 </script>
 
 <header data-tauri-drag-region class="grid h-12 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-b bg-background pl-3">
-  <!-- Brand -->
-  <div data-tauri-drag-region class="flex items-center gap-2.5">
-    <Logo class="pointer-events-none size-7" />
-    <span class="pointer-events-none text-sm font-semibold tracking-tight">Film Cast</span>
+  <!-- Brand: also the app menu -->
+  <div data-tauri-drag-region class="flex items-center">
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger>
+        {#snippet child({ props })}
+          <button
+            {...props}
+            class="group flex h-8 items-center gap-2.5 rounded-md pr-2 pl-1 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-expanded:bg-muted"
+            title="Film Cast menu"
+          >
+            <Logo class="size-7" />
+            <span class="text-sm font-semibold tracking-tight">Film Cast</span>
+            <svg class="size-3.5 text-muted-foreground transition-transform group-aria-expanded:rotate-180" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
+          </button>
+        {/snippet}
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Content class="w-56" align="start" sideOffset={6}>
+        <DropdownMenu.Item onSelect={() => (aboutOpen = true)}>About Film Cast</DropdownMenu.Item>
+        <DropdownMenu.Separator />
+        <DropdownMenu.CheckboxItem checked={app.options.checkNews !== false} onCheckedChange={setCheckUpdates}>
+          Check for updates
+        </DropdownMenu.CheckboxItem>
+      </DropdownMenu.Content>
+    </DropdownMenu.Root>
   </div>
 
   <!-- TV picker, centered -->
@@ -76,7 +105,7 @@
             {:else if app.scanning}
               <span class="text-muted-foreground">Looking for TVs…</span>
             {:else}
-              <span class="text-muted-foreground">No TV found. Turn it on, then refresh</span>
+              <span class="text-muted-foreground">No TV found yet. Turn it on; it shows up by itself</span>
             {/if}
           </span>
           <svg class="size-4 shrink-0 text-muted-foreground transition-transform group-aria-expanded:rotate-180" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
@@ -112,13 +141,6 @@
     <Button variant="ghost" size="icon" title="Open the log files (to report a problem)" onclick={openLogs}>
       <Icon name="log" class="size-4" />
     </Button>
-    <Button variant="ghost" size="icon" title="Look for TVs again" disabled={app.scanning} onclick={scan}>
-      {#if app.scanning}
-        <Spinner />
-      {:else}
-        <Icon name="refresh" class="size-4" />
-      {/if}
-    </Button>
 
     <div class="mx-1 h-5 w-px bg-border"></div>
 
@@ -144,6 +166,8 @@
     </div>
   </div>
 </header>
+
+<About bind:open={aboutOpen} />
 
 <style>
   .winbtn {

@@ -95,18 +95,37 @@ export async function init() {
     await addFiles(opened);
     app.selected = opened[0];
   }
-  await scan();
+  keepScanning();
 }
 
-export async function scan() {
-  app.scanning = true;
-  const found = (await call("discover")) ?? [];
-  app.devices = found;
-  if (!found.some((d) => d.id === app.deviceId)) {
-    app.deviceId = found[0]?.id ?? null;
+/** Seconds between looks for TVs: often until one is found, then now and then. */
+const SCAN_EVERY_NONE = 10;
+const SCAN_EVERY_FOUND = 60;
+
+/** Look for TVs now and then by itself; there is no refresh button. */
+async function keepScanning() {
+  for (;;) {
+    await scan();
+    const wait = app.devices.length ? SCAN_EVERY_FOUND : SCAN_EVERY_NONE;
+    await new Promise((r) => setTimeout(r, wait * 1000));
   }
-  app.scanning = false;
-  persist();
+}
+
+async function scan() {
+  if (app.scanning) return;
+  app.scanning = true;
+  try {
+    const found = (await invoke("discover")) ?? [];
+    app.devices = found;
+    if (!found.some((d) => d.id === app.deviceId)) {
+      app.deviceId = found[0]?.id ?? null;
+    }
+    persist();
+  } catch (e) {
+    logProblem("warn", `looking for TVs: ${e}`);
+  } finally {
+    app.scanning = false;
+  }
 }
 
 export function device() {
@@ -235,7 +254,7 @@ export async function setBurn(path, burn) {
 /** Cast `path`, from `start` seconds; by default where it was left off. */
 export async function castFile(path, start = resumeAt(path)) {
   if (!app.deviceId) {
-    toast("No TV selected. Turn the TV on and press refresh.", "warning");
+    toast("No TV found yet. Turn the TV on; it shows up here within a few seconds.", "warning");
     return;
   }
   app.selected = path;

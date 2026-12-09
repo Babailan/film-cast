@@ -26,6 +26,16 @@ export const update = $state({
   error: null,
 });
 
+/** What the About window shows. */
+export const about = $state({
+  version: null,
+  /** Newest release on GitHub ("0.3.1"), once known. */
+  latest: null,
+  checkedAt: null,
+  checking: false,
+  error: null,
+});
+
 export const news = $state({
   /** Notices not dismissed: { id, kind: "update"|"info"|"warning", message, link?, linkText? } */
   items: [],
@@ -106,33 +116,48 @@ async function fetchJson(url) {
   return r.json();
 }
 
-/** Check GitHub (unless turned off or checked recently) and show what applies. */
-export async function checkNews() {
-  if (app.options.checkNews === false) {
-    news.items = [];
-    return;
-  }
+/** Check GitHub (unless turned off or checked recently) and show what
+ * applies. `force`: check now even if turned off or checked recently (the
+ * About window's button). */
+export async function checkNews({ force = false } = {}) {
   let version = "0.0.0";
   try {
     version = await getVersion();
   } catch {}
+  about.version = version;
   const data = load();
+  showRelease(data);
+  if (app.options.checkNews === false && !force) {
+    news.items = [];
+    return;
+  }
   const fresh = data.checkedAt && Date.now() - data.checkedAt < CHECK_HOURS * 3600 * 1000;
-  if (!fresh) {
+  if (!fresh || force) {
+    about.checking = true;
+    about.error = null;
     // Each part on its own: a missing file must not hide the other.
     const [release, notes] = await Promise.allSettled([fetchJson(RELEASE_URL), fetchJson(ANNOUNCEMENTS_URL)]);
     if (release.status === "fulfilled") {
       data.release = { tag: release.value.tag_name, url: release.value.html_url };
+    } else {
+      about.error = "Could not reach GitHub. Check your internet connection.";
     }
     if (notes.status === "fulfilled") {
       data.announcements = Array.isArray(notes.value?.announcements) ? notes.value.announcements : [];
     }
     data.checkedAt = Date.now();
     save(data);
+    about.checking = false;
+    showRelease(data);
   }
   news.items = pick(data, version);
   const next = news.items.find((i) => i.kind === "update");
   if (next) downloadUpdate(next.version);
+}
+
+function showRelease(data) {
+  about.latest = data.release?.tag ? data.release.tag.replace(/^v/i, "") : null;
+  about.checkedAt = data.checkedAt ?? null;
 }
 
 let progressListening = false;

@@ -27,7 +27,8 @@ struct AppState {
     /// None when GStreamer was not found (see `startup_error`).
     ctl: Option<Arc<Controller>>,
     startup_error: Option<String>,
-    devices: Mutex<Vec<Device>>,
+    /// TVs found, with how many scans in a row each has been missing from.
+    devices: Mutex<Vec<(Device, u32)>>,
     probes: Mutex<HashMap<PathBuf, MediaInfo>>,
     thumbs: Mutex<HashMap<PathBuf, Option<String>>>,
     /// One thumbnail decode at a time: 4K HEVC frames are expensive.
@@ -340,6 +341,9 @@ fn server_port(state: State<'_, AppState>) -> Option<u16> {
     state.ctl.as_ref().map(|c| c.port())
 }
 
+/// Scans in a row a TV may be missing from before it leaves the list.
+const MISSED_SCANS: u32 = 2;
+
 #[tauri::command]
 async fn discover(state: State<'_, AppState>) -> CmdResult<Vec<DeviceDto>> {
     let found = tauri::async_runtime::spawn_blocking(|| {
@@ -347,9 +351,17 @@ async fn discover(state: State<'_, AppState>) -> CmdResult<Vec<DeviceDto>> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    let dto = found.iter().map(DeviceDto::from).collect();
-    *state.devices.lock().unwrap() = found;
-    Ok(dto)
+    // The app scans every so often; a TV that misses one scan (mDNS replies
+    // get lost) stays listed, so a cast to it still works.
+    let mut devices = state.devices.lock().unwrap();
+    let mut next: Vec<(Device, u32)> = found.into_iter().map(|d| (d, 0)).collect();
+    for (d, missed) in devices.iter() {
+        if missed + 1 < MISSED_SCANS && !next.iter().any(|(n, _)| n.id == d.id) {
+            next.push((d.clone(), missed + 1));
+        }
+    }
+    *devices = next;
+    Ok(devices.iter().map(|(d, _)| DeviceDto::from(d)).collect())
 }
 
 /// The dropped or picked paths that are video files.
@@ -422,7 +434,7 @@ async fn plan_for(
     let caps = device_id
         .and_then(|id| {
             let devices = state.devices.lock().unwrap();
-            devices.iter().find(|d| d.id == id).map(|d| d.caps())
+            devices.iter().map(|(d, _)| d).find(|d| d.id == id).map(|d| d.caps())
         })
         .unwrap_or(discovery::DeviceCaps {
             hevc: true,
@@ -531,9 +543,10 @@ async fn cast(
         .lock()
         .unwrap()
         .iter()
+        .map(|(d, _)| d)
         .find(|d| d.id == device_id)
         .cloned()
-        .ok_or("That TV is no longer on the list. Refresh and pick it again.")?;
+        .ok_or("That TV is no longer on the network. Check that it is on, then pick it again.")?;
     let prefs = Prefs {
         force_transcode,
         no_hevc,

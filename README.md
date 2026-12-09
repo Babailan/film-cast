@@ -140,8 +140,9 @@ background, checks its signature, and **Restart and update** installs it (Window
 for permission once) and starts the new version.
 
 Each notice can be dismissed and does not come back. No server of our own is involved,
-but GitHub sees the request (your IP address); turn it off under **Advanced → Check for
-updates and news**.
+but GitHub sees the request (your IP address); turn it off in the app menu (click
+**Film Cast**, top left) → **Check for updates**. **About Film Cast** in the same menu
+shows the version and checks for a new one on request.
 
 To post an announcement, edit `announcements.json` on `master`:
 
