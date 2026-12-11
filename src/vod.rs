@@ -61,8 +61,14 @@ const AUDIO_INIT: &str = "a_init.mp4";
 struct Chunk {
     /// Decode time of its first sample, file time.
     t: f64,
+    /// Where it sits on a keyframe grid: the presentation time of the
+    /// keyframe that starts it or came last before it (video), its decode
+    /// time (audio).
+    g: f64,
     /// Whether a decoder can start with it (always true for audio).
     key: bool,
+    /// Whether it starts a muxer fragment.
+    fragment: bool,
     data: Arc<Vec<u8>>,
 }
 
@@ -80,6 +86,8 @@ struct MemInner {
     /// Some chunks were sent and dropped: the oldest held is no longer
     /// where the run started.
     dropped: bool,
+    /// `g` of the last keyframe chunk.
+    last_key: f64,
 }
 
 /// The muxer output of one rendition of a run, kept in memory: the init
@@ -151,10 +159,27 @@ impl MemTrack {
                     return;
                 };
                 let key = !self.video || textstream::starts_with_sync(&data).unwrap_or(false);
+                let scale = m.timescale as f64;
+                let t = t as f64 / scale;
+                let fragment = textstream::starts_fragment(&data);
+                // Keyed runs cut video at every keyframe: each chunk starts
+                // one, at the presentation time of its first sample.
+                let g = if !self.video {
+                    t
+                } else if key || fragment {
+                    t + textstream::first_composition_offset(&data).unwrap_or(0) as f64 / scale
+                } else {
+                    m.last_key
+                };
+                if self.video && (key || fragment) {
+                    m.last_key = g;
+                }
                 m.held_bytes += data.len();
                 m.chunks.push_back(Chunk {
-                    t: t as f64 / m.timescale as f64,
+                    t,
+                    g,
                     key,
+                    fragment,
                     data: Arc::new(data),
                 });
             }
@@ -208,6 +233,80 @@ impl MemTrack {
         Ok(Some(out))
     }
 
+    /// Segment `[start, hi)` of a keyframe grid once its chunks are there:
+    /// from the chunk that starts nearest `start` to the one nearest `hi`
+    /// (video chunks start at keyframes, audio ones every 0.1 s). `Ok(None)`
+    /// while incomplete; `Err(())` if its first chunk was sent and dropped.
+    /// `last_key`: for video, the last keyframe before `hi`: its chunk
+    /// (a whole keyframe interval) comes out once complete, so the segment
+    /// is complete with it, without waiting for the next interval.
+    fn segment_keyed(&self, start: f64, hi: f64, last_key: Option<f64>) -> Result<Option<Vec<u8>>, ()> {
+        let m = self.inner.lock().unwrap();
+        let done = self.finished.load(Ordering::Relaxed);
+        let n = m.chunks.len();
+        if let Some(k) = last_key
+            && !done
+            && !m.chunks.back().is_some_and(|c| c.g >= k - KEYED_SLACK)
+        {
+            return Ok(None);
+        }
+        let complete_before = |x: f64| m.chunks.partition_point(|c| c.g < x - KEYED_SLACK);
+        let nearest = |x: f64| -> Option<usize> {
+            if x.is_infinite() {
+                return done.then_some(n);
+            }
+            let j = m.chunks.partition_point(|c| c.g < x);
+            if j == n {
+                return done.then_some(n);
+            }
+            Some(if j > 0 && x - m.chunks[j - 1].g < m.chunks[j].g - x { j - 1 } else { j })
+        };
+        let Some(lo) = nearest(start) else {
+            return Ok(None);
+        };
+        if m.dropped && lo == 0 && m.chunks.front().is_none_or(|c| (c.g - start).abs() > KEYED_SLACK) {
+            return Err(());
+        }
+        let hi = match last_key {
+            Some(_) if hi.is_infinite() => done.then_some(n),
+            Some(_) => Some(complete_before(hi)),
+            None => nearest(hi),
+        };
+        let Some(hi) = hi else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for c in m.chunks.range(lo..hi.max(lo)) {
+            out.extend_from_slice(&c.data);
+        }
+        Ok(Some(out))
+    }
+
+    /// Drop chunks of a keyframe grid that come before `start` (sent),
+    /// keeping the one that starts at it.
+    fn drop_keyed_before(&self, start: f64) {
+        let mut m = self.inner.lock().unwrap();
+        while m.chunks.front().is_some_and(|c| c.g < start - KEYED_SLACK) {
+            let c = m.chunks.pop_front().unwrap();
+            m.held_bytes -= c.data.len();
+            m.dropped = true;
+        }
+    }
+
+    /// The chunks held, for the log: count, then (decode time, grid time,
+    /// keyframe) of the first few and the last.
+    fn describe(&self) -> String {
+        let m = self.inner.lock().unwrap();
+        let show = |c: &Chunk| format!("{:.3}/{:.3}{}{}", c.t, c.g, if c.key { "K" } else { "" }, if c.fragment { "F" } else { "" });
+        let first: Vec<String> = m.chunks.iter().take(if self.video { 40 } else { 6 }).map(show).collect();
+        format!(
+            "{} chunks: {} … {}",
+            m.chunks.len(),
+            first.join(" "),
+            m.chunks.back().map(show).unwrap_or_default()
+        )
+    }
+
     /// Whether a keyframe chunk at or before `t` is still held.
     fn has_key_before(&self, t: f64) -> bool {
         let m = self.inner.lock().unwrap();
@@ -231,6 +330,9 @@ struct Run {
     n: u64,
     session: Arc<Session>,
     first: u64,
+    /// Start and end of segment `first`, file time.
+    start: f64,
+    first_end: f64,
 }
 
 impl Run {
@@ -243,7 +345,7 @@ impl Run {
         [true, false]
             .into_iter()
             .filter_map(|v| self.track(v))
-            .map(|t| t.last_time().unwrap_or(self.first as f64 * SEGMENT_SECS))
+            .map(|t| t.last_time().unwrap_or(self.start))
             .fold(f64::INFINITY, f64::min)
             .min(f64::MAX)
     }
@@ -273,6 +375,7 @@ pub struct VodSession {
     root: PathBuf,
     texts: Vec<TextTrack>,
     duration: f64,
+    grid: Grid,
     lookahead: f64,
     run: Mutex<Arc<Run>>,
     /// Held while a run is being replaced.
@@ -320,14 +423,38 @@ impl VodSession {
             Some(VideoAction::Transcode { .. }) => LOOKAHEAD_TRANSCODE_SECS,
             _ => LOOKAHEAD_COPY_SECS,
         };
-        let first = segment_at(offset.clamp(0.0, duration)).min(segment_count(duration) - 1);
-        let run = start_run(media, plan, root, &texts, first, lookahead)?;
-        tracing::info!(
-            id = %id,
-            "VOD stream: {} segments of {SEGMENT_SECS}s, starting with segment {first}; \
-             converted {lookahead}s ahead of requests, in memory",
-            segment_count(duration)
-        );
+        let keys = match plan.video {
+            Some(VideoAction::Copy(_)) => crate::keyframes::video_keyframes(&media.path),
+            _ => None,
+        };
+        let grid = match &keys {
+            Some(keys) => Grid::keyed(keys, duration),
+            None => Grid::uniform(duration),
+        };
+        let first = grid.at(offset.clamp(0.0, duration));
+        let run = start_run(media, plan, root, &texts, &grid, first, lookahead)?;
+        if grid.keyed {
+            tracing::info!(
+                id = %id,
+                "VOD stream: {} segments starting at the file's keyframes (up to {:.1}s), \
+                 starting with segment {first} at {}; converted {lookahead}s ahead of requests, in memory",
+                grid.len(),
+                grid.longest(),
+                crate::fmt_time(grid.start(first))
+            );
+        } else {
+            tracing::info!(
+                id = %id,
+                "VOD stream: {} segments of {SEGMENT_SECS}s{}, starting with segment {first}; \
+                 converted {lookahead}s ahead of requests, in memory",
+                grid.len(),
+                if matches!(plan.video, Some(VideoAction::Copy(_))) {
+                    " (no keyframe index in the file)"
+                } else {
+                    ""
+                }
+            );
+        }
         Ok(Arc::new(VodSession {
             id,
             plan: plan.clone(),
@@ -336,13 +463,14 @@ impl VodSession {
             old_cues: Mutex::new(vec![Vec::new(); texts.len()]),
             texts,
             duration,
+            wanted: AtomicU64::new(grid.end_in_file(first).to_bits()),
+            grid,
             lookahead,
             run: Mutex::new(run),
             switching: tokio::sync::Mutex::new(()),
             last: Mutex::default(),
             played: AtomicBool::new(false),
             master: Mutex::new(None),
-            wanted: AtomicU64::new(((first + 1) as f64 * SEGMENT_SECS).to_bits()),
             covered: Mutex::default(),
         }))
     }
@@ -352,7 +480,7 @@ impl VodSession {
     }
 
     fn segments(&self) -> u64 {
-        segment_count(self.duration)
+        self.grid.len()
     }
 
     /// Wait until the first segment of every rendition is converted, then
@@ -360,7 +488,7 @@ impl VodSession {
     pub async fn wait_ready(&self, _min_secs: f64, timeout: Duration) -> Result<()> {
         let started = Instant::now();
         let run = self.current();
-        let count = self.segments();
+        let (start, hi) = (self.grid.start(run.first), self.grid.end(run.first));
         loop {
             if let Some(e) = run.session.state().error {
                 bail!("conversion failed: {e}");
@@ -370,7 +498,11 @@ impl VodSession {
                 Some(t) => {
                     t.init().is_some()
                         && matches!(
-                            t.segment(None, segment_end(run.first, count), false),
+                            if self.grid.keyed {
+                                t.segment_keyed(start, hi, v.then(|| self.grid.last_key_in(run.first)).flatten())
+                            } else {
+                                t.segment(None, hi, false)
+                            },
                             Ok(Some(_))
                         )
                 }
@@ -387,6 +519,13 @@ impl VodSession {
                 return Err(crate::hls::StreamStalled.into());
             }
             if started.elapsed() > timeout {
+                for (v, t) in [true, false].into_iter().filter_map(|v| Some((v, run.track(v)?))) {
+                    tracing::warn!(
+                        "{} not ready for [{start:.3}, {hi:.3}): {}",
+                        if v { "video" } else { "audio" },
+                        t.describe()
+                    );
+                }
                 bail!("conversion is too slow: no playable segment after {}s", timeout.as_secs());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -420,7 +559,7 @@ impl VodSession {
         if secs > load_f64(&self.wanted) {
             store_f64(&self.wanted, secs);
         }
-        let floor = (run.first + 1) as f64 * SEGMENT_SECS;
+        let floor = run.first_end;
         run.session
             .set_pace_limit(load_f64(&self.wanted).max(floor) + self.lookahead);
     }
@@ -465,10 +604,10 @@ impl VodSession {
         let count = self.segments();
         let mut p = format!(
             "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"{init}\"\n",
-            SEGMENT_SECS.ceil() as u32
+            (self.grid.longest().round() as u32).max(1)
         );
         for n in 0..count {
-            let len = segment_len(n, count, self.duration);
+            let len = self.grid.len_of(n);
             p.push_str(&format!("#EXTINF:{len:.3},\n{prefix}_{n:05}.m4s\n"));
         }
         p.push_str("#EXT-X-ENDLIST\n");
@@ -508,9 +647,14 @@ impl VodSession {
         if seg == run.first || self.continues(video, seg) {
             return false;
         }
-        let start = seg as f64 * SEGMENT_SECS;
+        let start = self.grid.start(seg);
         if start > run.produced_until() + FAR_SECS {
             return true;
+        }
+        if self.grid.keyed {
+            // Every segment starts with its own keyframe chunk: anything
+            // still held can be sent as it is.
+            return false;
         }
         // Out of order within reach: needs the keyframe before it.
         let produced = run.track(video).and_then(|t| t.last_time()).unwrap_or(0.0);
@@ -569,11 +713,18 @@ impl VodSession {
                 restarted = true;
                 continue;
             }
-            let hi = segment_end(seg, count);
-            self.want(&run, hi);
+            let hi = self.grid.end(seg);
+            let seg_start = self.grid.start(seg);
+            self.want(&run, self.grid.end_in_file(seg));
             let in_order = self.in_order(&run, video, seg);
-            let start = (seg != run.first).then_some(seg as f64 * SEGMENT_SECS);
-            match track.segment(start, hi, !in_order) {
+            let start = (seg != run.first).then_some(seg_start);
+            let found = if self.grid.keyed {
+                let last_key = video.then(|| self.grid.last_key_in(seg)).flatten();
+                track.segment_keyed(seg_start, hi, last_key)
+            } else {
+                track.segment(start, hi, !in_order)
+            };
+            match found {
                 Ok(Some(bytes)) if bytes.is_empty() => {
                     // Conversion finished before this segment of the playlist
                     // (the file's last frames come earlier, or its end is
@@ -587,7 +738,11 @@ impl VodSession {
                         self.played.store(true, Ordering::Relaxed);
                         self.note_served(&run, video, seg, in_order, bytes.len());
                         // Sent: memory keeps only what comes after it.
-                        track.drop_before(seg as f64 * SEGMENT_SECS);
+                        if self.grid.keyed {
+                            track.drop_keyed_before(seg_start);
+                        } else {
+                            track.drop_before(seg_start);
+                        }
                     }
                     let waited = asked.elapsed();
                     if waited > Duration::from_secs(2) {
@@ -650,7 +805,7 @@ impl VodSession {
             "{} segment {seg}: timestamps only",
             if video { "video" } else { "audio" }
         );
-        let t = (seg as f64 * SEGMENT_SECS * timescale as f64).round() as u64;
+        let t = (self.grid.start(seg) * timescale as f64).round() as u64;
         Ok(moof_with_decode_time(track, t))
     }
 
@@ -676,21 +831,22 @@ impl VodSession {
     async fn restart_at(&self, seg: u64, kind: &str) -> Result<()> {
         tracing::info!(
             "TV jumped to {} ({kind} segment {seg}); converting from there",
-            crate::fmt_time(seg as f64 * SEGMENT_SECS)
+            crate::fmt_time(self.grid.start(seg))
         );
         let started = Instant::now();
-        let (media, plan, root, texts, lookahead) = (
+        let (media, plan, root, texts, grid, lookahead) = (
             self.media.clone(),
             self.plan.clone(),
             self.root.clone(),
             self.texts.clone(),
+            self.grid.clone(),
             self.lookahead,
         );
         let run = tokio::task::spawn_blocking(move || {
-            start_run(&media, &plan, &root, &texts, seg, lookahead)
+            start_run(&media, &plan, &root, &texts, &grid, seg, lookahead)
         })
         .await??;
-        store_f64(&self.wanted, (seg + 1) as f64 * SEGMENT_SECS);
+        store_f64(&self.wanted, self.grid.end_in_file(seg));
         self.want(&run, 0.0);
         let old = std::mem::replace(&mut *self.run.lock().unwrap(), run);
         self.keep_subtitles_of(&old);
@@ -791,37 +947,22 @@ fn start_run(
     plan: &StreamPlan,
     root: &Path,
     texts: &[TextTrack],
+    grid: &Grid,
     first: u64,
     lookahead: f64,
 ) -> Result<Arc<Run>> {
-    let session = Session::start_with(
-        media,
-        plan,
-        root,
-        first as f64 * SEGMENT_SECS,
-        texts.to_vec(),
-        Mode::Vod,
-    )?;
-    session.set_pace_limit((first + 1) as f64 * SEGMENT_SECS + lookahead);
+    let (start, first_end) = (grid.start(first), grid.end_in_file(first));
+    let mode = if grid.keyed { Mode::VodKeyed } else { Mode::Vod };
+    let session = Session::start_with(media, plan, root, start, texts.to_vec(), mode)?;
+    session.set_pace_limit(first_end + lookahead);
     static RUNS: AtomicU64 = AtomicU64::new(0);
     Ok(Arc::new(Run {
         n: RUNS.fetch_add(1, Ordering::Relaxed),
         session,
         first,
+        start,
+        first_end,
     }))
-}
-
-/// End of segment `seg` of `count` (the last one runs to the end).
-fn segment_end(seg: u64, count: u64) -> f64 {
-    if seg + 1 >= count {
-        f64::INFINITY
-    } else {
-        (seg + 1) as f64 * SEGMENT_SECS
-    }
-}
-
-fn segment_at(secs: f64) -> u64 {
-    (secs / SEGMENT_SECS).floor().max(0.0) as u64
 }
 
 /// A tail shorter than this joins the segment before it: no frame may start
@@ -838,14 +979,98 @@ fn segment_count(duration: f64) -> u64 {
     }
 }
 
-/// Length of segment `n` of `count` in a stream of `duration` (the last one
-/// takes the rest, up to `SEGMENT_SECS + MIN_TAIL_SECS`).
-fn segment_len(n: u64, count: u64, duration: f64) -> f64 {
-    let rest = duration - n as f64 * SEGMENT_SECS;
-    if n + 1 >= count {
-        rest.max(0.001)
-    } else {
-        rest.clamp(0.001, SEGMENT_SECS)
+/// How far a chunk of a keyframe grid may start from its segment's listed
+/// start: the muxer's times and the file's index differ by a frame or two,
+/// and audio chunks are 0.1 s long.
+const KEYED_SLACK: f64 = 0.2;
+
+/// Where the playlists' segments start (video and audio alike).
+///
+/// Players such as Shaka (the Cast receiver's HLS player) put each segment
+/// where the playlist says it starts, not where its own timestamps say: the
+/// first one after a seek lands at its listed start, the rest follow on. A
+/// segment that really starts elsewhere shifts picture and sound against
+/// the subtitles by the difference. Copied video can only start at a
+/// keyframe, so with the file's keyframe index the segments start exactly
+/// at keyframes (`keyed`); without one, or when the video is converted
+/// (which starts anywhere), every `SEGMENT_SECS`.
+#[derive(Debug, Clone)]
+pub(crate) struct Grid {
+    starts: Vec<f64>,
+    /// The file's keyframes (keyed grids only).
+    keys: Vec<f64>,
+    duration: f64,
+    pub(crate) keyed: bool,
+}
+
+impl Grid {
+    pub(crate) fn uniform(duration: f64) -> Grid {
+        let count = segment_count(duration);
+        Grid {
+            starts: (0..count).map(|n| n as f64 * SEGMENT_SECS).collect(),
+            keys: Vec::new(),
+            duration,
+            keyed: false,
+        }
+    }
+
+    /// Segments that start at keyframes `keys` (ascending), each at least
+    /// `SEGMENT_SECS` long, the first at 0.
+    pub(crate) fn keyed(keys: &[f64], duration: f64) -> Grid {
+        let mut starts = vec![0.0];
+        for &k in keys {
+            if k - starts.last().unwrap() >= SEGMENT_SECS && duration - k >= MIN_TAIL_SECS {
+                starts.push(k);
+            }
+        }
+        Grid {
+            starts,
+            keys: keys.to_vec(),
+            duration,
+            keyed: true,
+        }
+    }
+
+    /// The last keyframe before the end of segment `n` (keyed grids).
+    pub(crate) fn last_key_in(&self, n: u64) -> Option<f64> {
+        if !self.keyed {
+            return None;
+        }
+        let end = self.end(n);
+        let i = self.keys.partition_point(|k| *k < end - 1e-6);
+        Some(self.keys.get(i.checked_sub(1)?).copied().unwrap_or(self.start(n)).max(self.start(n)))
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.starts.len() as u64
+    }
+
+    pub(crate) fn start(&self, n: u64) -> f64 {
+        self.starts[(n as usize).min(self.starts.len() - 1)]
+    }
+
+    /// End of segment `n` (the last one runs to the end: infinity).
+    pub(crate) fn end(&self, n: u64) -> f64 {
+        self.starts.get(n as usize + 1).copied().unwrap_or(f64::INFINITY)
+    }
+
+    /// End of segment `n`, the last one ending at the file's end.
+    fn end_in_file(&self, n: u64) -> f64 {
+        self.end(n).min(self.duration)
+    }
+
+    /// Length of segment `n` as the playlist lists it.
+    pub(crate) fn len_of(&self, n: u64) -> f64 {
+        (self.end_in_file(n) - self.start(n)).max(0.001)
+    }
+
+    /// The segment that `secs` falls in.
+    pub(crate) fn at(&self, secs: f64) -> u64 {
+        (self.starts.partition_point(|s| *s <= secs).max(1) - 1) as u64
+    }
+
+    fn longest(&self) -> f64 {
+        (0..self.len()).map(|n| self.len_of(n)).fold(0.0, f64::max)
     }
 }
 
@@ -986,9 +1211,87 @@ mod tests {
         // A sliver at the end joins the last segment.
         assert_eq!(segment_count(7370.2), 3685);
         assert_eq!(segment_count(0.2), 1);
-        assert!((segment_len(3684, 3685, 7370.2) - 2.2).abs() < 1e-9);
-        assert!((segment_len(3683, 3685, 7370.2) - 2.0).abs() < 1e-9);
-        assert_eq!(segment_at(7.9), 3);
+        let g = Grid::uniform(7370.2);
+        assert_eq!(g.len(), 3685);
+        assert!((g.len_of(3684) - 2.2).abs() < 1e-9);
+        assert!((g.len_of(3683) - 2.0).abs() < 1e-9);
+        assert_eq!(g.at(7.9), 3);
+        assert_eq!(g.end(3684), f64::INFINITY);
+    }
+
+    #[test]
+    fn keyframe_grid() {
+        // Keyframes every 0.8 s, then a long gap, and one too close to the end.
+        let keys = [0.0, 0.8, 1.6, 2.4, 3.2, 10.0, 10.8, 29.8];
+        let g = Grid::keyed(&keys, 30.0);
+        assert_eq!(g.starts, vec![0.0, 2.4, 10.0]);
+        assert_eq!(g.at(2.39), 0);
+        assert_eq!(g.at(2.4), 1);
+        assert_eq!(g.at(29.0), 2);
+        assert!((g.len_of(2) - 20.0).abs() < 1e-9);
+        assert!((g.longest() - 20.0).abs() < 1e-9);
+    }
+
+    /// A muxer chunk: `moof` with a tfdt of `t` seconds (timescale 1000)
+    /// and, for video, a first sample that is a keyframe shown `cto` ms later.
+    fn chunk(t: f64, key: bool, cto: u32) -> Vec<u8> {
+        fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(kind);
+            b.extend_from_slice(body);
+            b
+        }
+        let mut tfdt = vec![1, 0, 0, 0];
+        tfdt.extend_from_slice(&((t * 1000.0).round() as u64).to_be_bytes());
+        // trun with per-sample composition offsets (0x800); a fragment's
+        // first chunk (a keyframe) also has first-sample flags (0x4).
+        let mut trun = vec![0, 0, 0x08, if key { 0x04 } else { 0 }];
+        trun.extend_from_slice(&1u32.to_be_bytes()); // one sample
+        if key {
+            trun.extend_from_slice(&0u32.to_be_bytes());
+        }
+        trun.extend_from_slice(&cto.to_be_bytes());
+        let traf = [bx(b"tfdt", &tfdt), bx(b"trun", &trun)].concat();
+        [bx(b"moof", &bx(b"traf", &traf)), bx(b"mdat", &[0u8; 4])].concat()
+    }
+
+    fn init_1000() -> Vec<u8> {
+        fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(kind);
+            b.extend_from_slice(body);
+            b
+        }
+        let mut mdhd = vec![0u8; 12];
+        mdhd.extend_from_slice(&1000u32.to_be_bytes());
+        mdhd.extend_from_slice(&[0u8; 8]);
+        let moov = bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"mdhd", &mdhd))));
+        [bx(b"ftyp", b"iso6"), moov].concat()
+    }
+
+    #[test]
+    fn keyed_segments_start_at_their_keyframe_chunk() {
+        let v = MemTrack::new(true);
+        v.push(&init_1000());
+        assert_eq!(v.inner.lock().unwrap().timescale, 1000);
+        // Decode times run ~83 ms ahead of the keyframes' presentation times.
+        for (t, key) in [(9.917, true), (12.0, false), (19.917, true), (22.0, false), (29.917, true)] {
+            v.push(&chunk(t, key, 83));
+        }
+        let len = |r: Result<Option<Vec<u8>>, ()>| r.map(|o| o.map(|b| b.len()));
+        let (one, rest) = (chunk(0.0, true, 0).len(), chunk(0.0, false, 0).len());
+        // [10, 20): the keyframe chunk at 10 and the one after it.
+        assert_eq!(len(v.segment_keyed(10.0, 20.0, None)), Ok(Some(one + rest)));
+        // Video: complete once the chunk of its last keyframe is there.
+        assert_eq!(len(v.segment_keyed(10.0, 20.0, Some(10.0))), Ok(Some(one + rest)));
+        assert_eq!(len(v.segment_keyed(30.0, 40.0, Some(35.0))), Ok(None));
+        // The last segment needs the end of the stream.
+        assert_eq!(len(v.segment_keyed(30.0, f64::INFINITY, None)), Ok(None));
+        v.finish();
+        assert_eq!(len(v.segment_keyed(30.0, f64::INFINITY, None)), Ok(Some(one)));
+        // Sent and dropped: gone.
+        v.drop_keyed_before(30.0);
+        assert_eq!(len(v.segment_keyed(10.0, 20.0, None)), Err(()));
     }
 
     #[test]

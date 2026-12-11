@@ -482,6 +482,35 @@ pub(crate) fn starts_with_sync(seg: &[u8]) -> Option<bool> {
     flags.map(|f| f & 0x0001_0000 == 0)
 }
 
+/// Whether an fMP4 media segment starts a fragment: `cmafmux` gives the
+/// first chunk of each fragment its own first-sample flags, and a video
+/// fragment starts at a keyframe (open-GOP ones are not flagged as sync).
+pub(crate) fn starts_fragment(seg: &[u8]) -> bool {
+    find_box(seg, &[b"moof", b"traf", b"trun"])
+        .and_then(|trun| trun.get(0..4))
+        .is_some_and(|f| be_u32(f) & 0x4 != 0)
+}
+
+/// Composition offset of the first sample of an fMP4 media segment, in
+/// timescale units (its presentation time minus its decode time); 0 when
+/// the fragment has none.
+pub(crate) fn first_composition_offset(seg: &[u8]) -> Option<i64> {
+    let trun = find_box(seg, &[b"moof", b"traf", b"trun"])?;
+    let version = *trun.first()?;
+    let tr_flags = be_u32(trun.get(0..4)?) & 0x00ff_ffff;
+    if tr_flags & 0x800 == 0 {
+        return Some(0);
+    }
+    let mut p = 8;
+    for bit in [0x1, 0x4, 0x100, 0x200, 0x400] {
+        if tr_flags & bit != 0 {
+            p += 4;
+        }
+    }
+    let raw = be_u32(trun.get(p..p + 4)?);
+    Some(if version == 1 { raw as i32 as i64 } else { raw as i64 })
+}
+
 /// Decode time (`tfdt`) of the first fragment in an fMP4 media segment, in
 /// timescale units.
 pub(crate) fn decode_time(seg: &[u8]) -> Option<u64> {

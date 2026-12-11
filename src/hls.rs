@@ -51,6 +51,15 @@ pub enum Mode {
     /// 1 s chunks whose decode times are positions in the source file, and
     /// subtitle samples only collected.
     Vod,
+    /// As `Vod`, but cut at every keyframe instead of every second: for
+    /// copied video whose segments start at the file's keyframes.
+    VodKeyed,
+}
+
+impl Mode {
+    pub fn is_vod(self) -> bool {
+        matches!(self, Mode::Vod | Mode::VodKeyed)
+    }
 }
 
 /// A session that has produced no audio or video by now is stuck, not slow:
@@ -207,7 +216,7 @@ impl Session {
         texts: Vec<TextTrack>,
         mode: Mode,
     ) -> Result<Arc<Session>> {
-        let vod = mode == Mode::Vod;
+        let vod = mode.is_vod();
         let id = format!(
             "{:x}",
             std::time::SystemTime::now()
@@ -236,7 +245,7 @@ impl Session {
                 // stall the TV's receiver (its subtitles freeze while it
                 // takes one in). Split them into ~2 s CMAF chunks instead.
                 if vod {
-                    memory_sink(&pipeline, MemTrack::new(true))
+                    memory_sink(&pipeline, MemTrack::new(true), mode == Mode::VodKeyed)
                 } else {
                     let chunk = matches!(v, VideoAction::Copy(_)).then_some(COPY_CHUNK_SECS);
                     cmaf_sink(&pipeline, &dir, "v", chunk).map(|s| (s, None))
@@ -248,7 +257,7 @@ impl Session {
             .as_ref()
             .map(|_| {
                 if vod {
-                    memory_sink(&pipeline, MemTrack::new(false))
+                    memory_sink(&pipeline, MemTrack::new(false), mode == Mode::VodKeyed)
                 } else {
                     cmaf_sink(&pipeline, &dir, "a", None).map(|s| (s, None))
                 }
@@ -429,7 +438,7 @@ impl Session {
 
     /// Seconds of media available in every rendition's playlist.
     pub fn produced_secs(&self) -> f64 {
-        if self.mode == Mode::Vod {
+        if self.mode.is_vod() {
             let until = [&self.mem_video, &self.mem_audio]
                 .into_iter()
                 .flatten()
@@ -492,7 +501,7 @@ impl Session {
             }
             let media_ready =
                 self.produced_secs() >= min_secs || (st.eos && self.produced_secs() > 0.0);
-            if media_ready && (self.mode == Mode::Vod || self.text.ready()) {
+            if media_ready && (self.mode.is_vod() || self.text.ready()) {
                 return self.write_master();
             }
             if Instant::now() > deadline {
@@ -636,21 +645,32 @@ fn make(factory: &str) -> Result<gst::Element> {
 }
 
 /// `cmafmux` cutting ~1 s chunks, its output handed to `track` in memory.
-/// A bin with a `sink` pad, like `hlscmafsink`.
+/// A bin with a `sink` pad, like `hlscmafsink`. `keyed`: a chunk per
+/// keyframe interval instead (video; audio every 0.1 s), so a segment that
+/// starts at a keyframe starts with its own chunk.
 fn memory_sink(
     pipeline: &gst::Pipeline,
     track: Arc<MemTrack>,
+    keyed: bool,
 ) -> Result<(gst::Element, Option<Arc<MemTrack>>)> {
     let bin = gst::Bin::new();
     let mux = make("cmafmux")?;
-    mux.set_property(
-        "fragment-duration",
-        gst::ClockTime::from_seconds(TARGET_SEGMENT_SECS as u64),
-    );
-    mux.set_property(
-        "chunk-duration",
-        gst::ClockTime::from_nseconds((VOD_CHUNK_SECS * 1e9) as u64),
-    );
+    if keyed {
+        // One chunk per keyframe interval, starting at the keyframe (open-GOP
+        // keyframes included, which duration-based fragments miss); audio
+        // in 0.1 s fragments.
+        mux.set_property("fragment-duration", gst::ClockTime::from_mseconds(100));
+        mux.set_property_from_str("chunk-mode", "keyframe");
+    } else {
+        mux.set_property(
+            "fragment-duration",
+            gst::ClockTime::from_seconds(TARGET_SEGMENT_SECS as u64),
+        );
+        mux.set_property(
+            "chunk-duration",
+            gst::ClockTime::from_nseconds((VOD_CHUNK_SECS * 1e9) as u64),
+        );
+    }
     let out = make("fakesink")?;
     out.set_property("sync", false);
     out.set_property("async", false);
@@ -841,14 +861,19 @@ fn on_pad(
                     link_chain(pipeline, pad, &[make("aacparse")?, queue()?], &sinkpad)
                 }
                 AudioAction::TranscodeAac { channels, kbps } => {
-                    let tail = vec![
-                        make("audioconvert")?,
-                        make("audioresample")?,
+                    // Stereo from surround at the original loudness (see
+                    // `downmix`); other layouts as audioconvert makes them.
+                    let mut tail = if *channels == 2 {
+                        crate::downmix::stereo_chain(make)?
+                    } else {
+                        vec![make("audioconvert")?, make("audioresample")?]
+                    };
+                    tail.extend([
                         capsfilter(&format!("audio/x-raw,channels={channels},rate=48000"))?,
                         aac_encoder(*kbps)?,
                         make("aacparse")?,
                         queue()?,
-                    ];
+                    ]);
                     link_decoded(pipeline, pad, tail, &sinkpad)
                 }
             };

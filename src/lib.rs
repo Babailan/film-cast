@@ -5,6 +5,8 @@
 pub mod cast;
 pub mod controller;
 pub mod discovery;
+mod downmix;
+pub mod keyframes;
 pub mod hls;
 pub mod logging;
 pub mod media;
