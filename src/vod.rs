@@ -427,10 +427,13 @@ impl VodSession {
             Some(VideoAction::Copy(_)) => crate::keyframes::video_keyframes(&media.path),
             _ => None,
         };
-        let grid = match &keys {
-            Some(keys) => Grid::keyed(keys, duration),
-            None => Grid::uniform(duration),
-        };
+        let (grid, gap) = Grid::for_file(keys.as_deref(), duration);
+        if let Some(gap) = gap {
+            tracing::warn!(
+                id = %id,
+                "the file's keyframe index leaves a {gap:.1}s gap; using 2s segments instead"
+            );
+        }
         let first = grid.at(offset.clamp(0.0, duration));
         let run = start_run(media, plan, root, &texts, &grid, first, lookahead)?;
         if grid.keyed {
@@ -1003,7 +1006,24 @@ pub(crate) struct Grid {
     pub(crate) keyed: bool,
 }
 
+/// Longest keyed segment allowed. A longer one means the file's keyframe
+/// index skips a stretch: that segment would be held whole in memory (hundreds
+/// of MB for a 4K film) and take long to convert, so such a file gets the
+/// uniform grid instead.
+pub(crate) const MAX_KEYED_SEGMENT_SECS: f64 = 20.0;
+
 impl Grid {
+    /// The keyed grid when the file's keyframes are known and no segment
+    /// would be longer than `MAX_KEYED_SEGMENT_SECS`; otherwise the uniform
+    /// grid, with the too-long segment's length when that was the reason.
+    pub(crate) fn for_file(keys: Option<&[f64]>, duration: f64) -> (Grid, Option<f64>) {
+        match keys.map(|k| Grid::keyed(k, duration)) {
+            Some(g) if g.longest() <= MAX_KEYED_SEGMENT_SECS => (g, None),
+            Some(g) => (Grid::uniform(duration), Some(g.longest())),
+            None => (Grid::uniform(duration), None),
+        }
+    }
+
     pub(crate) fn uniform(duration: f64) -> Grid {
         let count = segment_count(duration);
         Grid {
@@ -1230,6 +1250,21 @@ mod tests {
         assert_eq!(g.at(29.0), 2);
         assert!((g.len_of(2) - 20.0).abs() < 1e-9);
         assert!((g.longest() - 20.0).abs() < 1e-9);
+
+        // Up to 20 s per segment keeps the keyframe grid...
+        let (g, gap) = Grid::for_file(Some(&keys), 30.0);
+        assert!(g.keyed && gap.is_none());
+        // ...but an index that skips 154 s falls back to 2 s segments.
+        let sparse = [0.0, 10.0, 164.2, 174.2];
+        let (g, gap) = Grid::for_file(Some(&sparse), 200.0);
+        assert!(!g.keyed);
+        assert_eq!(g.len(), 100);
+        assert!((gap.unwrap() - 154.2).abs() < 1e-9);
+        // So does a long stretch from the last keyframe to the end.
+        let (g, gap) = Grid::for_file(Some(&[0.0, 10.0]), 60.0);
+        assert!(!g.keyed && (gap.unwrap() - 50.0).abs() < 1e-9);
+        let (g, gap) = Grid::for_file(None, 60.0);
+        assert!(!g.keyed && gap.is_none());
     }
 
     /// A muxer chunk: `moof` with a tfdt of `t` seconds (timescale 1000)
