@@ -173,10 +173,17 @@ pub fn plan_with(media: &MediaInfo, caps: DeviceCaps, prefs: &Prefs, ocr: bool) 
         .audio
         .get(audio_index)
         .map(|a| match (&a.codec, prefs.force_transcode) {
-            (AudioCodec::Aac, false) => AudioAction::Copy,
+            // Cast receivers decode AAC as stereo only: a 5.1 AAC track makes
+            // the TV fail the stream (error 100) whatever the video is.
+            (AudioCodec::Aac, false) if a.channels <= 2 => AudioAction::Copy,
             (codec, _) => {
-                if let AudioCodec::Other(c) = codec {
-                    reasons.push(format!("audio codec {c} is not supported"));
+                match codec {
+                    AudioCodec::Other(c) => reasons.push(format!("audio codec {c} is not supported")),
+                    AudioCodec::Aac if !prefs.force_transcode => reasons.push(format!(
+                        "{}-channel AAC is mixed down to stereo",
+                        a.channels
+                    )),
+                    _ => {}
                 }
                 AudioAction::TranscodeAac {
                     channels: 2,
@@ -282,8 +289,8 @@ mod tests {
                 caps: String::new(),
             }),
             audio: vec![AudioStream {
+                channels: if audio == AudioCodec::Aac { 2 } else { 6 },
                 codec: audio,
-                channels: 6,
                 language: None,
                 caps: String::new(),
             }],
@@ -391,6 +398,23 @@ mod tests {
                 kbps: 192
             })
         );
+    }
+
+    #[test]
+    fn surround_aac_is_mixed_down() {
+        let mut m = media(VideoCodec::Hevc, 10, 1080, AudioCodec::Aac);
+        m.audio[0].channels = 6;
+        let p = plan(&m, GTV, &Prefs::default());
+        assert_eq!(
+            p.audio,
+            Some(AudioAction::TranscodeAac {
+                channels: 2,
+                kbps: 192
+            })
+        );
+        assert!(p.reasons.iter().any(|r| r.contains("6-channel AAC")));
+        m.audio[0].channels = 2;
+        assert_eq!(plan(&m, GTV, &Prefs::default()).audio, Some(AudioAction::Copy));
     }
 
     #[test]

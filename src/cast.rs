@@ -317,6 +317,11 @@ impl CastClient {
         payload["mediaSessionId"] = json!(self.media_session()?);
         let reply = self.request(&tid, NS_MEDIA, payload).await?;
         if reply["type"] == "INVALID_REQUEST" {
+            // The media session is gone: the TV gave up on the stream (it
+            // reports why as an ERROR message, logged when it arrives).
+            if reply["reason"] == "INVALID_MEDIA_SESSION_ID" {
+                bail!("the TV stopped the stream because it could not play it");
+            }
             bail!("device rejected the command: {}", reply["reason"]);
         }
         Ok(())

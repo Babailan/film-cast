@@ -451,10 +451,10 @@ impl VodSession {
                 "VOD stream: {} segments of {SEGMENT_SECS}s{}, starting with segment {first}; \
                  converted {lookahead}s ahead of requests, in memory",
                 grid.len(),
-                if matches!(plan.video, Some(VideoAction::Copy(_))) {
-                    " (no keyframe index in the file)"
-                } else {
-                    ""
+                match (&plan.video, gap) {
+                    (Some(VideoAction::Copy(_)), Some(_)) => " (keyframe index has gaps)",
+                    (Some(VideoAction::Copy(_)), None) => " (no keyframe index in the file)",
+                    _ => "",
                 }
             );
         }
