@@ -3,6 +3,8 @@
 Cast local video files to Chromecast, Google TV, Android TV and TVs with
 Google Cast built in, from Windows (Linux/macOS should work too).
 
+![Film Cast: the video library, the selected video's audio and subtitles, and the player bar, casting to a TV](docs/screenshot.png)
+
 - **Plays almost anything.** Formats the TV can't play are converted on the fly;
   formats it can play are only repackaged, so 4K HEVC/HDR stays bit-for-bit.
 - **Instant start.** Playback begins after the first ~12 seconds are ready.
